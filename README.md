@@ -6,6 +6,12 @@
 
 > **免责声明**：本项目为社区开源工具，非 Antigravity 官方出品。所有功能均通过官方 Sidecar 接口（`agentapi`、`product.v1.ConversationService`）、只读本地数据与官方 Lifecycle Hooks 实现，不读取 OAuth 凭据，不涉及任何协议绕过。
 
+## 界面预览
+
+| 会话列表（深色） | 实时对话与急停（深色） | Artifacts 产物预览（浅色） | 跨项目新建会话 |
+| :---: | :---: | :---: | :---: |
+| <img src="./docs/screenshots/01-list-dark.png" width="210" alt="会话列表" /> | <img src="./docs/screenshots/02-chat-dark.png" width="210" alt="实时对话与上下文监控" /> | <img src="./docs/screenshots/03-artifacts-light.png" width="210" alt="浅色模式 Artifacts 产物预览" /> | <img src="./docs/screenshots/04-new-session-dark.png" width="210" alt="跨项目新建会话" /> |
+
 ## 核心能力
 
 - **实时看板与多会话追踪**：只读访问本地 `conversation_summaries.db`、`transcript.jsonl`（超大历史分页秒开）与 Artifacts 产物；SSE 增量推送运行态（含主推理、后台任务、子代理进度）与未读标记。

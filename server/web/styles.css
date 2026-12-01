@@ -1882,6 +1882,10 @@ textarea.field-input,
 }
 
 .artifacts-body { gap: 12px; }
+.artifacts-body .pills-scroll {
+  flex: 0 0 auto;
+  align-items: center;
+}
 
 .artifact-content {
   flex: 1;

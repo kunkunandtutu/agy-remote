@@ -6,6 +6,12 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 
 > **Disclaimer**: This is an unofficial community project built exclusively on Antigravity's official Sidecar APIs (`agentapi`, `product.v1.ConversationService`), read-only local data, and official Lifecycle Hooks.
 
+## Screenshots
+
+| Session List (Dark) | Live Chat & Stop (Dark) | Artifacts Preview (Light) | New Session |
+| :---: | :---: | :---: | :---: |
+| <img src="./docs/screenshots/01-list-dark.png" width="210" alt="Session List" /> | <img src="./docs/screenshots/02-chat-dark.png" width="210" alt="Live Chat" /> | <img src="./docs/screenshots/03-artifacts-light.png" width="210" alt="Artifacts Preview" /> | <img src="./docs/screenshots/04-new-session-dark.png" width="210" alt="New Session" /> |
+
 ## Highlights
 
 - **Real-time Session Dashboard**: Fast read-only access to local `conversation_summaries.db`, paginated `transcript.jsonl`, and Artifacts, synced live via SSE.
