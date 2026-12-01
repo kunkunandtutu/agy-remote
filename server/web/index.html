@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f766e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>AGY Remote</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="/icon-512.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell">
+    <!-- LIST VIEW -->
+    <section id="list-view" class="view">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-title">AGY Remote</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="server-settings-btn" class="icon-btn hidden" title="服务器设置" aria-label="服务器设置">⚙</button>
+          <button id="toggle-search-btn" class="icon-btn" title="搜索" aria-label="搜索">⌕</button>
+          <button id="refresh-list-btn" class="icon-btn" title="刷新" aria-label="刷新">↻</button>
+          <button id="theme-btn" class="icon-btn" title="切换主题" aria-label="切换主题">◐</button>
+          <button id="open-new-btn" class="btn-primary btn-sm">+ 新建</button>
+        </div>
+      </header>
+
+      <div class="filter-bar">
+        <div id="search-row" class="search-wrap hidden">
+          <span class="search-icon">⌕</span>
+          <input id="search-input" type="search" placeholder="搜索标题、摘要或项目" autocomplete="off" />
+          <button type="button" id="clear-search-btn" class="clear-btn" aria-label="关闭搜索">✕</button>
+        </div>
+        <div class="filter-controls">
+          <div id="status-tabs" class="seg-control" role="tablist">
+            <button type="button" class="seg-btn active" data-status="">全部</button>
+            <button type="button" class="seg-btn" data-status="running">
+              <span>运行中</span>
+              <span id="seg-running-badge" class="seg-badge running hidden">0</span>
+            </button>
+            <button type="button" class="seg-btn" data-status="unread">
+              <span>未读</span>
+              <span id="seg-unread-badge" class="seg-badge unread hidden">0</span>
+            </button>
+          </div>
+          <button type="button" id="project-picker-btn" class="project-picker-btn" aria-label="按项目筛选">
+            <span id="project-picker-label">全部项目</span>
+            <span class="picker-caret">▾</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="unread-bar" class="unread-bar hidden">
+        <span id="unread-bar-text">0 条已完成未读</span>
+        <button type="button" id="mark-all-read-btn" class="mark-read-btn">全部标为已读</button>
+      </div>
+
+      <main id="conv-list" class="conv-list"></main>
+    </section>
+
+    <!-- DETAIL VIEW -->
+    <section id="detail-view" class="view hidden">
+      <header class="topbar detail-topbar">
+        <button id="back-btn" class="icon-btn" aria-label="返回列表">←</button>
+        <div id="detail-title-area" class="detail-title-area">
+          <div class="detail-title-row">
+            <span id="detail-status-dot" class="dot"></span>
+            <h2 id="detail-title">加载中…</h2>
+          </div>
+          <div id="detail-subtitle" class="detail-subtitle"></div>
+        </div>
+        <div class="topbar-actions">
+          <button id="artifacts-btn" class="btn-ghost btn-sm hidden">
+            产物 <span id="artifacts-badge" class="mini-badge">0</span>
+          </button>
+          <button id="conv-menu-btn" class="icon-btn" aria-label="会话操作">⋯</button>
+        </div>
+      </header>
+
+      <div id="subagent-strip" class="subagent-strip hidden"></div>
+      <div id="subagent-panel" class="subagent-panel hidden"></div>
+      <div id="handoff-banner" class="handoff-banner hidden">
+        <div class="handoff-banner-main">
+          <span id="handoff-banner-dot" class="dot running"></span>
+          <span id="handoff-banner-text">正在接力…</span>
+        </div>
+        <div id="handoff-banner-actions" class="handoff-banner-actions"></div>
+      </div>
+
+      <main id="chat-scroll" class="chat-scroll">
+        <div id="load-more-wrap" class="load-more-wrap hidden">
+          <button id="load-more-btn" class="btn-ghost btn-sm">加载更早记录</button>
+        </div>
+        <div id="chat-messages" class="chat-messages"></div>
+        <div id="running-banner" class="running-banner hidden">
+          <span class="dot pulse"></span>
+          <span id="running-banner-text">桌面端 Agent 正在处理中，实时同步…</span>
+        </div>
+      </main>
+
+      <button id="scroll-bottom-btn" class="fab-bottom hidden" aria-label="回到底部">↓ 最新消息</button>
+
+      <footer id="composer-footer" class="composer">
+        <div id="subagent-readonly-bar" class="subagent-readonly-bar hidden">
+          <span>子代理只读进度（防误发）</span>
+          <button type="button" id="subagent-unlock-btn" class="link-btn">仍要发消息</button>
+        </div>
+        <div id="composer-inner" class="composer-inner">
+          <div class="composer-bar">
+            <button type="button" id="ctx-pill" class="ctx-pill hidden" aria-label="上下文用量与缓存命中率">
+              <span class="ctx-pill-row">
+                <span id="ctx-usage-text" class="ctx-usage"></span>
+                <span id="ctx-cache-text" class="ctx-cache"></span>
+              </span>
+              <span class="ctx-track"><span id="ctx-fill" class="ctx-fill"></span></span>
+            </button>
+            <div class="composer-attach-tools">
+              <button type="button" id="stop-conv-btn" class="composer-tool-btn stop-btn hidden" title="急停当前会话" aria-label="急停当前会话">
+                <span class="stop-icon" aria-hidden="true">■</span>
+                <span id="stop-conv-label">急停</span>
+              </button>
+              <button type="button" id="msg-pick-file-btn" class="composer-tool-btn" title="上传图片或文件" aria-label="上传图片或文件">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+                </svg>
+                <span>附件</span>
+              </button>
+              <input id="msg-file-input" type="file" multiple class="hidden" />
+            </div>
+          </div>
+          <div id="msg-attachments" class="attachment-strip hidden"></div>
+          <form id="send-form" class="composer-row">
+            <textarea
+              id="msg-input"
+              rows="2"
+              aria-label="输入消息"
+            ></textarea>
+            <button type="submit" id="send-btn" class="btn-primary send-btn">发送</button>
+          </form>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- AUTH GATE (shown when server requires access token) -->
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <h2 class="auth-title">连接 AGY Remote</h2>
+      <p class="auth-desc">该桌面端已开启访问口令保护，请输入安装脚本生成的 Access Token。</p>
+      <form id="auth-form" class="auth-form">
+        <input
+          id="auth-token-input"
+          class="field-input"
+          type="password"
+          placeholder="输入访问口令 (BOARD_ACCESS_TOKEN)"
+          autocomplete="current-password"
+          required
+        />
+        <div id="auth-error" class="form-error hidden"></div>
+        <button type="submit" id="auth-submit-btn" class="btn-primary btn-block">验证并进入</button>
+        <button type="button" id="auth-native-settings-btn" class="btn-ghost btn-block hidden">修改服务器地址 / 口令</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- NEW CONVERSATION SHEET -->
+  <div id="new-modal" class="modal-backdrop hidden">
+    <div class="sheet sheet-form">
+      <div class="sheet-header">
+        <h3>新建桌面端会话</h3>
+        <button type="button" class="icon-btn" data-close="new-modal">✕</button>
+      </div>
+      <form id="new-conv-form" class="sheet-form-container">
+        <div class="sheet-body">
+          <label class="field-label" for="new-project">所属项目</label>
+          <select id="new-project" class="field-input"></select>
+
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="new-model-family">模型</label>
+              <select id="new-model-family" class="field-input">
+                <option value="default">跟随桌面端默认</option>
+                <option value="gemini-4-neon" selected>Gemini 4 Neon</option>
+                <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="new-model-effort">档位</label>
+              <select id="new-model-effort" class="field-input">
+                <option value="xhigh" selected>Extra (xh)</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label" for="new-title">标题（可选）</label>
+          <input id="new-title" class="field-input" type="text" placeholder="留空自动生成" />
+
+          <label class="field-label" for="new-prompt">初始指令</label>
+          <textarea id="new-prompt" class="field-input field-textarea" rows="6" aria-label="初始指令"></textarea>
+
+          <div class="sheet-attach-bar">
+            <button type="button" id="new-pick-file-btn" class="btn-ghost btn-sm attach-action-btn">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+              </svg>
+              <span>添加附件</span>
+            </button>
+            <input id="new-file-input" type="file" multiple class="hidden" />
+          </div>
+          <div id="new-attachments" class="attachment-strip hidden"></div>
+        </div>
+        <div class="sheet-footer">
+          <div id="new-error" class="form-error hidden"></div>
+          <button type="submit" id="new-submit" class="btn-primary btn-block">创建并进入围观</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ARTIFACTS SHEET -->
+  <div id="artifacts-modal" class="modal-backdrop hidden">
+    <div class="sheet sheet-tall">
+      <div class="sheet-header">
+        <h3 id="artifacts-sheet-title">Artifacts 产物</h3>
+        <button type="button" class="icon-btn" data-close="artifacts-modal">✕</button>
+      </div>
+      <div class="sheet-body artifacts-body">
+        <div id="artifacts-tabs" class="pills-scroll"></div>
+        <article id="artifact-content" class="markdown-body artifact-content"></article>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONVERSATION ACTIONS SHEET -->
+  <div id="action-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>会话管理</h3>
+        <button type="button" class="icon-btn" data-close="action-modal">✕</button>
+      </div>
+      <div class="sheet-body action-list">
+        <button type="button" id="act-handoff" class="action-item">一键接力（开新会话）</button>
+        <button type="button" id="act-watch" class="action-item">关注完成提醒</button>
+        <button type="button" id="act-pin" class="action-item">置顶 / 取消置顶</button>
+        <button type="button" id="act-mark-unread" class="action-item">标为未读</button>
+        <button type="button" id="act-rename" class="action-item">重命名会话</button>
+        <button type="button" id="act-archive" class="action-item">归档会话</button>
+        <button type="button" id="act-copy-id" class="action-item">复制会话 ID</button>
+        <button type="button" id="act-notif-perm" class="action-item hidden">开启手机通知权限</button>
+        <button type="button" id="act-toggle-archived-list" class="action-item hidden">切换显示已归档</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PROJECT PICKER SHEET -->
+  <div id="project-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>按项目筛选</h3>
+        <button type="button" class="icon-btn" data-close="project-modal">✕</button>
+      </div>
+      <div id="project-grid" class="sheet-body project-grid"></div>
+    </div>
+  </div>
+
+  <!-- HANDOFF SHEET -->
+  <div id="handoff-modal" class="modal-backdrop hidden">
+    <div class="sheet sheet-form">
+      <div class="sheet-header">
+        <h3>一键接力（开新会话）</h3>
+        <button type="button" class="icon-btn" data-close="handoff-modal">✕</button>
+      </div>
+      <form id="handoff-form" class="sheet-form-container">
+        <div class="sheet-body">
+          <div id="handoff-source-info" class="handoff-info-card"></div>
+
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="handoff-model-family">新会话模型</label>
+              <select id="handoff-model-family" class="field-input">
+                <option value="default">跟随桌面端默认</option>
+                <option value="gemini-4-neon" selected>Gemini 4 Neon</option>
+                <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="handoff-model-effort">档位</label>
+              <select id="handoff-model-effort" class="field-input"></select>
+            </div>
+          </div>
+
+          <label class="field-label" for="handoff-title">新会话标题</label>
+          <input id="handoff-title" class="field-input" type="text" required />
+
+          <label class="field-label" for="handoff-next-prompt">接力后直接做什么（可选，留空仅待命）</label>
+          <textarea id="handoff-next-prompt" class="field-input field-textarea" rows="5" aria-label="接力后指令"></textarea>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="handoff-archive-old" />
+            <span>接力成功后自动归档当前旧会话</span>
+          </label>
+        </div>
+        <div class="sheet-footer">
+          <div id="handoff-error" class="form-error hidden"></div>
+          <button type="submit" id="handoff-submit" class="btn-primary btn-block">开始一键接力</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONTEXT & CACHE SHEET -->
+  <div id="ctx-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>上下文用量与缓存命中</h3>
+        <button type="button" class="icon-btn" data-close="ctx-modal">✕</button>
+      </div>
+      <div id="ctx-modal-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- SHARE RECEIVER SHEET -->
+  <div id="share-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>发送到 AGY Remote</h3>
+        <button type="button" class="icon-btn" data-close="share-modal">✕</button>
+      </div>
+      <div id="share-modal-body" class="sheet-body share-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- IMAGE LIGHTBOX -->
+  <div id="image-lightbox" class="modal-backdrop lightbox-backdrop hidden">
+    <div class="lightbox-inner">
+      <button type="button" class="icon-btn lightbox-close" data-close="image-lightbox" aria-label="关闭预览">✕</button>
+      <img id="lightbox-img" class="lightbox-img" alt="图片预览" />
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

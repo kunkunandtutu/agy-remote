@@ -1,0 +1,15 @@
+{
+  "display_name": "AGY Remote",
+  "description": "Mobile & Web dashboard for monitoring Antigravity desktop sessions and sending messages over your private network.",
+  "command": "__PYTHON_BIN__",
+  "args": ["-u", "server.py"],
+  "restart_policy": "always",
+  "env": {
+    "BOARD_SIDECAR_ID": "agy-remote",
+    "BOARD_BIND_HOST": "__BIND_HOST__",
+    "BOARD_PORT": "__BIND_PORT__",
+    "BOARD_ALLOW_ALL_INTERFACES": "__ALLOW_ALL_INTERFACES__",
+    "BOARD_ACCESS_TOKEN": "__ACCESS_TOKEN__",
+    "PYTHONUNBUFFERED": "1"
+  }
+}

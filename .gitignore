@@ -1,0 +1,28 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Android build artifacts & signing keys (NEVER commit keystores or APKs)
+android/build/
+android/dist/
+*.apk
+*.aab
+*.idsig
+*.keystore
+*.jks
+*.p12
+*.pem
+
+# Local runtime configs
+server/sidecar.json
+.env
+.env.*

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  server-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile Python sources
+        run: python -m py_compile server/server.py hooks/stop_guard.py
+      - name: Run unit & HTTP tests
+        run: python -m unittest discover -s tests -v
+
+  frontend-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax check web/app.js
+        run: node --check server/web/app.js
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build ephemeral-signed APK
+        run: bash android/build.sh
+      - name: Upload CI APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-remote-debug-apk
+          path: android/dist/*.apk
+          retention-days: 7
