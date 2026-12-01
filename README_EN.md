@@ -28,14 +28,14 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 
 **macOS / Linux:**
 ```bash
-git clone https://github.com/kunkunandtutu-stack/agy-remote.git
+git clone https://github.com/kunkunandtutu/agy-remote.git
 cd agy-remote
 bash scripts/install.sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/kunkunandtutu-stack/agy-remote.git
+git clone https://github.com/kunkunandtutu/agy-remote.git
 cd agy-remote
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
