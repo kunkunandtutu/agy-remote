@@ -253,7 +253,7 @@ PY
 
 if [ "$INSTALL_HOOK" = "1" ]; then
   if [ "$NON_INTERACTIVE" = "0" ]; then
-    read -r -p "是否同时安装「手机远程急停」Hook（推荐）? [Y/n]: " hook_ans
+    read -r -p "是否同时安装「手机远程急停 + 防 ask_question 卡死」Hook（推荐）? [Y/n]: " hook_ans
     if [[ "${hook_ans:-Y}" =~ ^[Nn]$ ]]; then
       INSTALL_HOOK="0"
     fi
@@ -264,15 +264,19 @@ if [ "$INSTALL_HOOK" = "1" ]; then
   HOOK_DEST="$HOOKS_DIR/agy_remote_stop_guard.py"
   cp "$REPO_DIR/hooks/stop_guard.py" "$HOOK_DEST"
   chmod +x "$HOOK_DEST"
-  echo "[5/5] Registering emergency stop hook in $CONFIG_DIR/hooks.json ..."
-  "$PYTHON_BIN" - "$CONFIG_DIR/hooks.json" "$PYTHON_BIN" "$HOOK_DEST" "$SIDECAR_ID" <<'PY'
+  ASK_HOOK_DEST="$HOOKS_DIR/agy_remote_ask_guard.py"
+  cp "$REPO_DIR/hooks/ask_guard.py" "$ASK_HOOK_DEST"
+  chmod +x "$ASK_HOOK_DEST"
+  echo "[5/5] Registering emergency stop & ask_question guard hooks in $CONFIG_DIR/hooks.json ..."
+  "$PYTHON_BIN" - "$CONFIG_DIR/hooks.json" "$PYTHON_BIN" "$HOOK_DEST" "$ASK_HOOK_DEST" "$SIDECAR_ID" <<'PY'
 import json, shlex, shutil, sys, time
 from pathlib import Path
 
 hooks_path = Path(sys.argv[1])
 py_bin = sys.argv[2]
 hook_dest = sys.argv[3]
-sidecar_id = sys.argv[4]
+ask_hook_dest = sys.argv[4]
+sidecar_id = sys.argv[5]
 
 if hooks_path.is_file():
     bak = hooks_path.with_name(f"{hooks_path.name}.bak-{time.strftime('%Y%m%d%H%M%S')}")
@@ -288,10 +292,21 @@ hooks["agy-remote-stop"] = {
     "PostInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
     "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
 }
+ask_cmd = f"{shlex.quote(py_bin)} {shlex.quote(ask_hook_dest)} --sidecar-id {shlex.quote(sidecar_id)}"
+hooks["agy-remote-ask-guard"] = {
+    "enabled": True,
+    "PreInvocation": [{"type": "command", "command": ask_cmd, "timeout": 5}],
+    "PreToolUse": [
+        {
+            "matcher": "ask_question",
+            "hooks": [{"type": "command", "command": ask_cmd, "timeout": 5}],
+        }
+    ],
+}
 hooks_path.write_text(json.dumps(hooks, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY
 else
-  echo "[5/5] Skipped emergency stop hook installation."
+  echo "[5/5] Skipped lifecycle hook installation."
 fi
 
 # Print connection info & pairing string

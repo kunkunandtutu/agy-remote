@@ -55,6 +55,9 @@ NOTIFY_CONFIG_PATH = DATA_DIR / "notify_config.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 STOP_FLAGS_DIR = DATA_DIR / "stop_flags"
 STOP_FLAG_TTL_SEC = 180.0
+MOBILE_SESSIONS_DIR = DATA_DIR / "mobile_sessions"
+MOBILE_SESSION_TTL_SEC = 7200.0
+ASK_DENY_MARKER = "[MOBILE-REMOTE-ASK-DENIED]"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 BIND_HOST = os.environ.get("BOARD_BIND_HOST", "127.0.0.1").strip()
@@ -789,6 +792,43 @@ def _write_stop_flag(cid: str, message: str = "") -> dict[str, Any]:
     return payload
 
 
+def _mobile_session_path(cid: str) -> Path:
+    return MOBILE_SESSIONS_DIR / f"{cid}.json"
+
+
+def _touch_mobile_session(cid: str, source: str = "message") -> None:
+    """Mark a conversation as actively driven from mobile so ask_guard can prevent desktop modal deadlocks."""
+    if not UUID_RE.match(cid or ""):
+        return
+    try:
+        MOBILE_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        target = _mobile_session_path(cid)
+        existing: dict[str, Any] = {}
+        if target.is_file():
+            try:
+                parsed = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and float(parsed.get("expires_at") or 0.0) >= now:
+                    existing = parsed
+            except Exception:
+                existing = {}
+        payload: dict[str, Any] = {
+            "conversation_id": cid,
+            "source": source,
+            "created_at": float(existing.get("created_at") or now),
+            "updated_at": now,
+            "expires_at": now + MOBILE_SESSION_TTL_SEC,
+            "prompt_injected": bool(existing.get("prompt_injected", False)),
+        }
+        if existing.get("prompt_injected_at"):
+            payload["prompt_injected_at"] = existing["prompt_injected_at"]
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
+
+
 def _get_running_subagent_ids(cid: str) -> list[str]:
     if not DB_PATH.exists():
         return []
@@ -1423,13 +1463,15 @@ def _parse_transcript_items(
                 return full_c[:200000]
         return fallback
 
-    def _close_open_ask_questions(answer_text: str = "") -> None:
+    def _close_open_ask_questions(answer_text: str = "", intercepted: bool = False) -> None:
         if current_assistant is None:
             return
         aqs = current_assistant.get("ask_questions") or []
         for aq in reversed(aqs):
             if not aq.get("answered"):
                 aq["answered"] = True
+                if intercepted:
+                    aq["intercepted"] = True
                 if answer_text and not aq.get("answer_text"):
                     aq["answer_text"] = answer_text
                 break
@@ -1623,8 +1665,14 @@ def _parse_transcript_items(
             if current_assistant is not None and any(
                 not aq.get("answered") for aq in (current_assistant.get("ask_questions") or [])
             ):
+                err_str = str(err) if err else ""
+                is_intercepted = (ASK_DENY_MARKER in content) or (ASK_DENY_MARKER in err_str)
                 ans_text = _extract_ask_answer(content)
-                _close_open_ask_questions(ans_text or _truncate(content, 800))
+                fallback_ans = ans_text or _truncate(content, 800) or _truncate(err_str, 800)
+                _close_open_ask_questions(
+                    "" if is_intercepted else fallback_ans,
+                    intercepted=is_intercepted,
+                )
             summary_text = _truncate(content, 1600)
             if current_assistant is not None:
                 if summary_text or err:
@@ -2286,6 +2334,7 @@ def _run_handoff_job(job_id: str) -> None:
                 )
                 return
 
+        _touch_mobile_session(new_cid, source="handoff")
         if not next_prompt:
             with _HANDOFF_LOCK:
                 _HANDOFF_STANDBY_TARGETS[new_cid] = time.time()
@@ -3809,6 +3858,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             )
             if data and data.get("conversation", {}).get("id"):
                 cid = data["conversation"]["id"]
+                _touch_mobile_session(cid, source="create")
                 _mark_cid_auto_watched(cid)
                 log(
                     f"Created conversation {cid} via ConversationService "
@@ -3841,6 +3891,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 )
                 if m_id:
                     new_cid = m_id.group(0)
+                    _touch_mobile_session(new_cid, source="create")
                     _mark_cid_auto_watched(new_cid)
                 log(f"Created conversation {new_cid or '<unknown>'} via agentapi new-conversation")
                 self._send_json(
@@ -3889,6 +3940,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
             t0 = time.time()
             _clear_stop_flag(cid)
+            _touch_mobile_session(cid, source="message")
             args = ["send-message", f"--title={msg_title}", "--", cid, tagged_content]
             ok, stdout, stderr = run_agentapi(args, timeout=20.0)
             dur = int((time.time() - t0) * 1000)

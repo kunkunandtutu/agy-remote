@@ -188,19 +188,21 @@ cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encodi
 # Optional emergency stop hook
 $InstallHook = -not $NoHook
 if ($InstallHook -and (-not $Yes)) {
-    $hookAns = Read-Host "是否同时安装「手机远程急停」Hook（推荐）? [Y/n]"
+    $hookAns = Read-Host "是否同时安装「手机远程急停 + 防 ask_question 卡死」Hook（推荐）? [Y/n]"
     if ($hookAns -match "^[nN]$") { $InstallHook = $false }
 }
 
 if ($InstallHook) {
     $HookDest = Join-Path $HooksDir "agy_remote_stop_guard.py"
     Copy-Item -Force (Join-Path $RepoDir "hooks\stop_guard.py") $HookDest
+    $AskHookDest = Join-Path $HooksDir "agy_remote_ask_guard.py"
+    Copy-Item -Force (Join-Path $RepoDir "hooks\ask_guard.py") $AskHookDest
     $HooksJsonPath = Join-Path $ConfigDir "hooks.json"
-    Write-Host "[5/5] Registering emergency stop hook in $HooksJsonPath ..."
+    Write-Host "[5/5] Registering emergency stop & ask_question guard hooks in $HooksJsonPath ..."
     $MergeHookScript = @'
 import json, shutil, sys, time
 from pathlib import Path
-hooks_path, py_bin, hook_dest, sidecar_id = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+hooks_path, py_bin, hook_dest, ask_hook_dest, sidecar_id = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 if hooks_path.is_file():
     bak = hooks_path.with_name(f"{hooks_path.name}.bak-{time.strftime('%Y%m%d%H%M%S')}")
     shutil.copy2(hooks_path, bak)
@@ -214,11 +216,22 @@ hooks["agy-remote-stop"] = {
     "PostInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
     "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
 }
+ask_cmd = f'"{py_bin}" "{ask_hook_dest}" --sidecar-id "{sidecar_id}"'
+hooks["agy-remote-ask-guard"] = {
+    "enabled": True,
+    "PreInvocation": [{"type": "command", "command": ask_cmd, "timeout": 5}],
+    "PreToolUse": [
+        {
+            "matcher": "ask_question",
+            "hooks": [{"type": "command", "command": ask_cmd, "timeout": 5}],
+        }
+    ],
+}
 hooks_path.write_text(json.dumps(hooks, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 '@
-    & $PythonBin -c $MergeHookScript $HooksJsonPath $PythonBin $HookDest $SidecarId
+    & $PythonBin -c $MergeHookScript $HooksJsonPath $PythonBin $HookDest $AskHookDest $SidecarId
 } else {
-    Write-Host "[5/5] Skipped emergency stop hook installation."
+    Write-Host "[5/5] Skipped lifecycle hook installation."
 }
 
 $ConnectHost = if ($BindHost -eq "0.0.0.0" -and $IpEntries.Count -gt 0) { $IpEntries[0].IP } else { $BindHost }

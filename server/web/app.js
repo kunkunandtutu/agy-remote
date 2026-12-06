@@ -1535,6 +1535,7 @@ function renderAskQuestionCard(item, aq, aqIdx) {
   const answered = Boolean(aq.answered);
 
   if (answered) {
+    const intercepted = Boolean(aq.intercepted);
     const qPreview = questions.map((q, i) => `${questions.length > 1 ? `Q${i + 1}: ` : ""}${q.question}`).join(" / ");
     const optsHtml = questions
       .map(
@@ -1548,12 +1549,18 @@ function renderAskQuestionCard(item, aq, aqIdx) {
       )
       .join("");
     return `
-      <div class="ask-card answered">
+      <div class="ask-card ${intercepted ? "intercepted" : "answered"}">
         <div class="ask-card-head">
-          <span class="ask-status-pill answered">已确认</span>
+          <span class="ask-status-pill ${intercepted ? "intercepted" : "answered"}">${intercepted ? "已转文字提问" : "已确认"}</span>
           <span class="ask-head-summary">${escapeHtml(qPreview)}</span>
         </div>
-        ${aq.answer_text ? `<div class="ask-answer-box">${escapeHtml(aq.answer_text)}</div>` : ""}
+        ${
+          intercepted
+            ? `<div class="ask-card-note">已自动拦截桌面端原生弹窗，避免手机端卡死；请看下方正文回复并直接发消息回应。</div>`
+            : aq.answer_text
+            ? `<div class="ask-answer-box">${escapeHtml(aq.answer_text)}</div>`
+            : ""
+        }
         <details class="ask-history-details">
           <summary>查看当时选项</summary>
           <div class="ask-history-body">${optsHtml}</div>
@@ -1601,15 +1608,15 @@ function renderAskQuestionCard(item, aq, aqIdx) {
   return `
     <div class="ask-card pending" data-ask-card-wrap="${escapeHtml(cardKey)}">
       <div class="ask-card-head">
-        <span class="ask-status-pill pending">等待确认</span>
-        <span class="ask-head-summary">ask_question · 请选择方案</span>
+        <span class="ask-status-pill pending">桌面阻塞中</span>
+        <span class="ask-head-summary">ask_question · 需在电脑端点击确认</span>
       </div>
       ${qBlocksHtml}
       <div class="ask-card-actions">
+        <button type="button" class="btn-ghost btn-sm" data-ask-action="copy" data-ask-card="${escapeHtml(cardKey)}">复制所选方案</button>
         <button type="button" class="btn-ghost btn-sm" data-ask-action="fill" data-ask-card="${escapeHtml(cardKey)}">填入输入框</button>
-        <button type="button" class="btn-primary btn-sm" data-ask-action="send" data-ask-card="${escapeHtml(cardKey)}">发消息回应</button>
       </div>
-      <div class="ask-card-note">提示：手机端通过消息队列回应；若桌面端原生选框仍在阻塞，需在电脑端点击确认。</div>
+      <div class="ask-card-note warn">桌面端原生选框正在阻塞，此时手机端发消息会滞留在队列里不会立即生效，请在电脑端点击确认（手机发起或续聊的会话已启用自动拦截，避免再次卡死）。</div>
     </div>`;
 }
 
@@ -2079,6 +2086,12 @@ async function handleSendMessage(ev) {
     return;
   }
   if (!cid || (!content && !readyAtts.length)) return;
+  if (state.activeDetail?.meta?.waiting_input) {
+    const proceed = window.confirm(
+      "当前会话正阻塞在桌面端 ask_question 选框中。\n\n现在发出的消息会滞留在队列里，直到你在电脑端点击确认后才会被消费。\n\n确认仍要排队发送吗？"
+    );
+    if (!proceed) return;
+  }
 
   const btn = $("send-btn");
   btn.disabled = true;
@@ -3052,6 +3065,11 @@ function bindEvents() {
       const replyText = buildAskSelectionReplyText(cardKey);
       if (!replyText) {
         showToast("请先点选至少一个选项", 2200);
+        return;
+      }
+      if (action === "copy") {
+        const ok = await copyToClipboard(replyText);
+        showToast(ok ? "已复制所选方案" : "复制失败，请手动复制", 2000);
         return;
       }
       if (action === "fill") {

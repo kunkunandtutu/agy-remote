@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_PATH = REPO_ROOT / "server" / "server.py"
 HOOK_PATH = REPO_ROOT / "hooks" / "stop_guard.py"
+ASK_HOOK_PATH = REPO_ROOT / "hooks" / "ask_guard.py"
 
 
 def _load_server_module(env_overrides: dict[str, str]):
@@ -244,6 +245,89 @@ class TestStopGuardHook(unittest.TestCase):
             out = json.loads(proc.stdout)
             self.assertEqual(out.get("terminationBehavior"), "terminate")
             self.assertFalse(flag_file.exists())
+
+
+class TestAskGuardHook(unittest.TestCase):
+    def test_desktop_passthrough_and_mobile_guard(self):
+        cid = "abcdef12-3456-7890-abcd-ef1234567890"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["ANTIGRAVITY_APP_DATA_DIR"] = tmp
+            cmd = [sys.executable, str(ASK_HOOK_PATH), "--sidecar-id", "agy-remote-test"]
+
+            # 1. Non-mobile desktop session -> passthrough on both PreInvocation and PreToolUse
+            pre_tool_payload = json.dumps(
+                {
+                    "conversationId": cid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"id": "tc1", "name": "ask_question", "args": {"questions": []}},
+                }
+            )
+            proc = subprocess.run(cmd, input=pre_tool_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            pre_inv_payload = json.dumps({"conversationId": cid, "hookEventName": "PreInvocation"})
+            proc = subprocess.run(cmd, input=pre_inv_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            # 2. Mark mobile session via server helper -> PreInvocation injects once, then deduplicates
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                }
+            )
+            mod._touch_mobile_session(cid, source="create")
+
+            proc = subprocess.run(cmd, input=pre_inv_payload, text=True, capture_output=True, env=env, check=True)
+            out1 = json.loads(proc.stdout)
+            self.assertEqual(len(out1.get("injectSteps") or []), 1)
+            self.assertIn("[MOBILE-REMOTE-NO-ASK-QUESTION]", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Second PreInvocation must not re-inject
+            proc = subprocess.run(cmd, input=pre_inv_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            # Touching mobile session again preserves prompt_injected flag
+            mod._touch_mobile_session(cid, source="message")
+            proc = subprocess.run(cmd, input=pre_inv_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            # 3. PreToolUse for ask_question -> hard deny; other tools -> passthrough
+            proc = subprocess.run(cmd, input=pre_tool_payload, text=True, capture_output=True, env=env, check=True)
+            deny_out = json.loads(proc.stdout)
+            self.assertEqual(deny_out.get("decision"), "deny")
+            self.assertIn("[MOBILE-REMOTE-ASK-DENIED]", deny_out.get("reason") or "")
+
+            other_tool_payload = json.dumps(
+                {
+                    "conversationId": cid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"id": "tc2", "name": "run_command", "args": {"CommandLine": "ls"}},
+                }
+            )
+            proc = subprocess.run(cmd, input=other_tool_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            # 4. Expired mobile session -> passthrough and cleaned up
+            marker = Path(tmp) / "sidecar_data" / "agy-remote-test" / "data" / "mobile_sessions" / f"{cid}.json"
+            marker.write_text(json.dumps({"expires_at": time.time() - 10}), encoding="utf-8")
+            proc = subprocess.run(cmd, input=pre_tool_payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), {})
+            self.assertFalse(marker.exists())
+
+            # 5. Fallback detection via [手机远程] prefix in lastUserInput
+            tagged_pre_tool = json.dumps(
+                {
+                    "conversationId": cid,
+                    "hookEventName": "PreToolUse",
+                    "lastUserInput": "[手机远程] 帮我看下这个报错",
+                    "toolCall": {"id": "tc3", "name": "ask_question", "args": {}},
+                }
+            )
+            proc = subprocess.run(cmd, input=tagged_pre_tool, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout).get("decision"), "deny")
 
 
 if __name__ == "__main__":
