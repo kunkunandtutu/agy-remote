@@ -59,6 +59,9 @@ MOBILE_SESSIONS_DIR = DATA_DIR / "mobile_sessions"
 MOBILE_SESSION_TTL_SEC = 7200.0
 ASK_DENY_MARKER = "[MOBILE-REMOTE-ASK-DENIED]"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+QUOTA_MIN_REFRESH_SEC = 15.0
+QUOTA_CLI_TIMEOUT_SEC = 25.0
+AGY_BIN_OVERRIDE = os.environ.get("BOARD_AGY_BIN", "").strip()
 
 BIND_HOST = os.environ.get("BOARD_BIND_HOST", "127.0.0.1").strip()
 BIND_PORT = int(os.environ.get("BOARD_PORT", "4090"))
@@ -1095,6 +1098,266 @@ def run_agentapi(args: list[str], timeout: float = 20.0) -> tuple[bool, str, str
         return False, "", f"agentapi 执行超时（>{int(timeout)}s）"
     except Exception as exc:
         return False, "", str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Official CLI Manual Quota Query (`agy usage --json`, read-only, no polling)
+# ---------------------------------------------------------------------------
+
+_QUOTA_LOCK = threading.Lock()
+_QUOTA_IN_FLIGHT_EVENT: threading.Event | None = None
+_QUOTA_STATE: dict[str, Any] = {
+    "fetched_at": 0.0,
+    "data": None,
+    "error": None,
+}
+
+
+def _agy_bin() -> str | None:
+    override = os.environ.get("BOARD_AGY_BIN", "").strip() or AGY_BIN_OVERRIDE
+    if override:
+        cand = Path(override).expanduser()
+        if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return str(cand)
+        return None
+    found = shutil.which("agy")
+    if found:
+        return found
+    names = ("agy.exe", "agy.cmd", "agy") if os.name == "nt" else ("agy",)
+    search_dirs = [
+        HOME_DIR / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    for directory in search_dirs:
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return None
+
+
+def _is_active_reset_time(iso_str: str) -> bool:
+    s = str(iso_str or "").strip()
+    if not s:
+        return False
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() > 86400
+    except Exception:
+        return False
+
+
+def _parse_agy_usage_output(raw: str) -> tuple[dict[str, Any] | None, str | None]:
+    text = (raw or "").strip()
+    if not text:
+        return None, "agy usage 未返回内容"
+
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    break
+            except json.JSONDecodeError:
+                continue
+
+    if not payload:
+        return None, "无法解析 agy usage 返回数据"
+
+    status = str(payload.get("status") or "").strip().upper()
+    cmd = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+    raw_groups = data.get("groups")
+
+    if status and status != "SUCCESS" and not isinstance(raw_groups, list):
+        err_msg = str(payload.get("error") or payload.get("response") or status).strip()
+        return None, f"查询额度失败: {err_msg[:200]}"
+
+    if not isinstance(raw_groups, list):
+        return None, "agy usage 返回中缺少额度分组信息"
+
+    window_order = {"5h": 0, "weekly": 1}
+    groups: list[dict[str, Any]] = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        raw_buckets = g.get("buckets") if isinstance(g.get("buckets"), list) else []
+        buckets: list[dict[str, Any]] = []
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            try:
+                frac = float(b.get("remaining_fraction"))
+            except (TypeError, ValueError):
+                frac = 0.0
+            frac = max(0.0, min(1.0, frac))
+            raw_reset = str(b.get("reset_time") or "").strip()
+            reset_active = _is_active_reset_time(raw_reset)
+            win = str(b.get("window") or "").strip().lower()
+            buckets.append(
+                {
+                    "id": str(b.get("id") or ""),
+                    "name": str(b.get("name") or ""),
+                    "window": win,
+                    "remaining_fraction": round(frac, 6),
+                    "remaining_percent": round(frac * 100.0, 1),
+                    "reset_time": raw_reset if reset_active else "",
+                    "reset_active": reset_active,
+                    "description": str(b.get("description") or "").strip(),
+                }
+            )
+        buckets.sort(key=lambda item: (window_order.get(item["window"], 9), item["id"]))
+        groups.append(
+            {
+                "name": str(g.get("name") or "未命名模型池"),
+                "description": str(g.get("description") or "").strip(),
+                "buckets": buckets,
+            }
+        )
+
+    return (
+        {
+            "description": str(data.get("description") or "").strip(),
+            "groups": groups,
+        },
+        None,
+    )
+
+
+def get_quota_snapshot() -> dict[str, Any]:
+    """Return cached manual quota snapshot without invoking `agy`."""
+    exe = _agy_bin()
+    now = time.time()
+    with _QUOTA_LOCK:
+        fetched_at = float(_QUOTA_STATE.get("fetched_at") or 0.0)
+        cooldown = (
+            max(0, int(round(QUOTA_MIN_REFRESH_SEC - (now - fetched_at))))
+            if fetched_at > 0 and (now - fetched_at) < QUOTA_MIN_REFRESH_SEC
+            else 0
+        )
+        return {
+            "available": bool(exe),
+            "in_flight": _QUOTA_IN_FLIGHT_EVENT is not None,
+            "fetched_at": fetched_at,
+            "cooldown_remaining_sec": cooldown,
+            "data": _QUOTA_STATE.get("data"),
+            "error": _QUOTA_STATE.get("error"),
+            "source": "agy usage --json",
+        }
+
+
+def refresh_quota_manual() -> tuple[int, dict[str, Any]]:
+    """Run official `agy usage --json` once on explicit user action (singleflight + cooldown)."""
+    global _QUOTA_IN_FLIGHT_EVENT
+
+    exe = _agy_bin()
+    if not exe:
+        snap = get_quota_snapshot()
+        snap["error"] = "本机未找到官方 agy CLI，请先安装并登录后再查询额度"
+        return 503, snap
+
+    wait_event: threading.Event | None = None
+    is_leader = False
+    now = time.time()
+    with _QUOTA_LOCK:
+        fetched_at = float(_QUOTA_STATE.get("fetched_at") or 0.0)
+        if (
+            _QUOTA_STATE.get("data") is not None
+            and fetched_at > 0
+            and (now - fetched_at) < QUOTA_MIN_REFRESH_SEC
+        ):
+            snap = {
+                "available": True,
+                "in_flight": _QUOTA_IN_FLIGHT_EVENT is not None,
+                "fetched_at": fetched_at,
+                "cooldown_remaining_sec": max(
+                    1, int(round(QUOTA_MIN_REFRESH_SEC - (now - fetched_at)))
+                ),
+                "from_cache": True,
+                "data": _QUOTA_STATE.get("data"),
+                "error": None,
+                "source": "agy usage --json",
+            }
+            return 200, snap
+
+        if _QUOTA_IN_FLIGHT_EVENT is not None:
+            wait_event = _QUOTA_IN_FLIGHT_EVENT
+        else:
+            _QUOTA_IN_FLIGHT_EVENT = threading.Event()
+            wait_event = _QUOTA_IN_FLIGHT_EVENT
+            is_leader = True
+
+    if not is_leader:
+        wait_event.wait(timeout=QUOTA_CLI_TIMEOUT_SEC + 2.0)
+        snap = get_quota_snapshot()
+        snap["from_cache"] = True
+        if snap.get("error") and not snap.get("data"):
+            return 502, snap
+        return 200, snap
+
+    status_code = 200
+    parsed_data: dict[str, Any] | None = None
+    err_msg: str | None = None
+    try:
+        env = os.environ.copy()
+        exe_dir = str(Path(exe).resolve().parent)
+        cur_path = env.get("PATH", "")
+        path_parts = [p for p in cur_path.split(os.pathsep) if p]
+        if exe_dir not in path_parts:
+            env["PATH"] = os.pathsep.join([exe_dir] + path_parts)
+
+        proc = subprocess.run(
+            [exe, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=QUOTA_CLI_TIMEOUT_SEC,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raw_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            err_msg = f"agy usage 执行失败: {raw_err[:220]}"
+            status_code = 502
+        else:
+            parsed_data, parse_err = _parse_agy_usage_output(proc.stdout or "")
+            if parse_err or not parsed_data:
+                err_msg = parse_err or "解析额度数据失败"
+                status_code = 502
+    except subprocess.TimeoutExpired:
+        err_msg = f"agy usage 查询超时（>{int(QUOTA_CLI_TIMEOUT_SEC)}s）"
+        status_code = 504
+    except Exception as exc:
+        err_msg = f"调用 agy usage 失败: {exc}"
+        status_code = 502
+    finally:
+        with _QUOTA_LOCK:
+            if parsed_data is not None:
+                _QUOTA_STATE["data"] = parsed_data
+                _QUOTA_STATE["fetched_at"] = time.time()
+                _QUOTA_STATE["error"] = None
+            elif err_msg:
+                _QUOTA_STATE["error"] = err_msg
+            ev = _QUOTA_IN_FLIGHT_EVENT
+            _QUOTA_IN_FLIGHT_EVENT = None
+            if ev is not None:
+                ev.set()
+
+    snap = get_quota_snapshot()
+    snap["from_cache"] = False
+    if err_msg:
+        snap["error"] = err_msg
+    return status_code, snap
 
 
 # ---------------------------------------------------------------------------
@@ -3451,6 +3714,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         "can_upload": True,
                         "can_notifications": True,
                         "can_stop": _is_stop_hook_configured(),
+                        "can_check_quota": bool(_agy_bin()),
                     },
                 },
             )
@@ -3526,6 +3790,10 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if path == "/api/notifications/config":
             self._send_json(200, {"config": _load_notify_config()})
+            return
+
+        if path == "/api/quota":
+            self._send_json(200, get_quota_snapshot())
             return
 
         if path == "/api/conversations":
@@ -3783,6 +4051,11 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return
             updated = _update_notify_config(body)
             self._send_json(200, {"ok": True, "config": updated})
+            return
+
+        if path == "/api/quota/refresh":
+            status_code, payload = refresh_quota_manual()
+            self._send_json(status_code, payload)
             return
 
         if path == "/api/notifications/watch":

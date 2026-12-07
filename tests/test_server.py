@@ -330,5 +330,153 @@ class TestAskGuardHook(unittest.TestCase):
             self.assertEqual(json.loads(proc.stdout).get("decision"), "deny")
 
 
+class TestManualQuota(unittest.TestCase):
+    SAMPLE_AGY_OUTPUT = json.dumps(
+        {
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "usage": {"total_tokens": 0},
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Shared quota description",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Gemini 4 Neon, Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9023,
+                                    "reset_time": "2026-12-12T21:51:29Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.976,
+                                    "reset_time": "2026-12-07T08:39:52Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Claude Opus 5.5",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                }
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    def test_manual_quota_endpoints_and_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            count_file = Path(tmp) / "calls.txt"
+            mock_agy = Path(tmp) / "mock-agy"
+            mock_agy.write_text(
+                f"""#!{sys.executable}
+import sys
+from pathlib import Path
+assert sys.argv[1:] == ["usage", "--json"], sys.argv
+p = Path({str(count_file)!r})
+prev = int(p.read_text()) if p.exists() else 0
+p.write_text(str(prev + 1))
+print({self.SAMPLE_AGY_OUTPUT!r})
+""",
+                encoding="utf-8",
+            )
+            mock_agy.chmod(0o755)
+
+            token = "quota-secret-token"
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-quota-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_PORT": "0",
+                    "BOARD_ACCESS_TOKEN": token,
+                    "BOARD_AGY_BIN": str(mock_agy),
+                }
+            )
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            try:
+                def req(method: str, path: str, headers: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(method, path, body=b"{}" if method == "POST" else None, headers=headers or {})
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                # 1. Protected by auth
+                st, _ = req("GET", "/api/quota")
+                self.assertEqual(st, 401)
+                st, _ = req("POST", "/api/quota/refresh")
+                self.assertEqual(st, 401)
+
+                # 2. GET /api/quota reads cache only, must NOT invoke CLI
+                st, snap = req("GET", "/api/quota", headers=auth_hdr)
+                self.assertEqual(st, 200)
+                self.assertTrue(snap["available"])
+                self.assertIsNone(snap["data"])
+                self.assertFalse(count_file.exists())
+
+                # 3. POST /api/quota/refresh runs mock CLI once and sorts 5h before weekly
+                st, refreshed = req("POST", "/api/quota/refresh", headers=auth_hdr)
+                self.assertEqual(st, 200)
+                self.assertFalse(refreshed["from_cache"])
+                self.assertEqual(count_file.read_text(), "1")
+                groups = refreshed["data"]["groups"]
+                self.assertEqual(len(groups), 2)
+                self.assertEqual(groups[0]["buckets"][0]["window"], "5h")
+                self.assertEqual(groups[0]["buckets"][0]["remaining_percent"], 97.6)
+                self.assertTrue(groups[0]["buckets"][0]["reset_active"])
+                # Epoch 0 reset_time normalized to inactive
+                self.assertFalse(groups[1]["buckets"][0]["reset_active"])
+                self.assertEqual(groups[1]["buckets"][0]["reset_time"], "")
+
+                # 4. Immediate second refresh hits cooldown cache without re-running CLI
+                st, cached = req("POST", "/api/quota/refresh", headers=auth_hdr)
+                self.assertEqual(st, 200)
+                self.assertTrue(cached["from_cache"])
+                self.assertEqual(count_file.read_text(), "1")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_missing_agy_returns_503(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                    "BOARD_AGY_BIN": str(Path(tmp) / "nonexistent-agy"),
+                }
+            )
+            status, snap = mod.refresh_quota_manual()
+            self.assertEqual(status, 503)
+            self.assertFalse(snap["available"])
+            self.assertIn("agy", snap["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

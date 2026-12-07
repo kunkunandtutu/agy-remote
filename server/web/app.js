@@ -4,6 +4,9 @@ const state = {
   authenticated: false,
   authRequired: false,
   canStop: true,
+  canCheckQuota: true,
+  quotaSnapshot: null,
+  quotaLoading: false,
   projects: [],
   allConversations: [],
   conversations: [],
@@ -255,13 +258,41 @@ function initTheme() {
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", syncNativeTheme);
 }
 
-function toggleTheme() {
+function getEffectiveTheme() {
   const cur = document.documentElement.getAttribute("data-theme");
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const next = cur ? (cur === "dark" ? "light" : "dark") : (prefersDark ? "light" : "dark");
+  if (cur === "dark" || cur === "light") return cur;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function syncListMenuIndicator() {
+  const searchOpen = !$("search-row")?.classList.contains("hidden");
+  $("list-menu-btn")?.classList.toggle("active", searchOpen || Boolean(state.searchQuery));
+}
+
+function updateListMenuLabels() {
+  const searchOpen = !$("search-row")?.classList.contains("hidden");
+  const searchBtn = $("list-act-search");
+  if (searchBtn) {
+    searchBtn.textContent = searchOpen || state.searchQuery ? "关闭并清除搜索" : "搜索会话";
+  }
+  const themeBtn = $("list-act-theme");
+  if (themeBtn) {
+    const isDark = getEffectiveTheme() === "dark";
+    themeBtn.textContent = isDark ? "切换为浅色主题（当前：深色）" : "切换为深色主题（当前：浅色）";
+  }
+}
+
+function openListMenuModal() {
+  updateListMenuLabels();
+  $("list-menu-modal")?.classList.remove("hidden");
+}
+
+function toggleTheme() {
+  const next = getEffectiveTheme() === "dark" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("agy_board_theme", next);
   syncNativeTheme();
+  updateListMenuLabels();
 }
 
 let toastTimer = null;
@@ -883,8 +914,7 @@ function renderHeaderStats() {
     unreadBar.classList.add("hidden");
   }
 
-  const searchOpen = !$("search-row").classList.contains("hidden");
-  $("toggle-search-btn").classList.toggle("active", searchOpen || Boolean(state.searchQuery));
+  syncListMenuIndicator();
 }
 
 function renderProjectPills() {
@@ -1463,6 +1493,203 @@ function openContextModal() {
   if (!cs) return;
   renderContextModalBody(cs);
   $("ctx-modal").classList.remove("hidden");
+}
+
+function formatQuotaWindowLabel(bucket) {
+  const win = String(bucket?.window || "").toLowerCase();
+  if (win === "5h") return "5 小时限额剩余";
+  if (win === "weekly") return "本周限额剩余";
+  return bucket?.name || "剩余额度";
+}
+
+function formatQuotaResetLine(bucket) {
+  if (!bucket?.reset_active || !bucket?.reset_time) {
+    return (bucket?.remaining_fraction ?? 0) >= 0.999
+      ? "满额 · 尚未进入计时窗口"
+      : "暂无重置时间";
+  }
+  const dt = new Date(bucket.reset_time);
+  if (Number.isNaN(dt.getTime())) return `重置：${bucket.reset_time}`;
+
+  const now = new Date();
+  const diffMs = dt.getTime() - now.getTime();
+  const pad = (n) => String(n).padStart(2, "0");
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  const timePart = sameDay
+    ? `今天 ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+    : `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+
+  if (diffMs <= 0) {
+    return `预计重置：${timePart}（即将刷新）`;
+  }
+  const totalMin = Math.ceil(diffMs / 60000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  let rel = "";
+  if (days > 0) rel = `${days}天${hours}小时后`;
+  else if (hours > 0) rel = `${hours}小时${mins}分后`;
+  else rel = `${mins}分钟后`;
+  return `重置时间：${timePart}（${rel}）`;
+}
+
+function formatQuotaFetchedAt(tsSec) {
+  const ts = Number(tsSec || 0);
+  if (!ts) return "尚未查询";
+  const dt = new Date(ts * 1000);
+  if (Number.isNaN(dt.getTime())) return "已查询";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `上次查询：${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function renderQuotaModal() {
+  const body = $("quota-modal-body");
+  if (!body) return;
+
+  const snap = state.quotaSnapshot;
+  const loading = state.quotaLoading || Boolean(snap?.in_flight);
+  const available = snap ? snap.available !== false : state.canCheckQuota;
+  const groups = snap?.data?.groups;
+  const hasData = Array.isArray(groups) && groups.length > 0;
+  const errText = snap?.error ? String(snap.error) : "";
+
+  if (!available) {
+    body.innerHTML = `
+      <div class="quota-empty-card">
+        <div class="quota-group-name">本机未检测到官方 agy CLI</div>
+        <div class="ctx-note">额度查询仅通过官方只读命令 <code>agy usage --json</code> 实现，不读取 OAuth 凭据。请在电脑端安装并登录 <code>agy</code> CLI 后重启 Sidecar 再试。</div>
+      </div>
+    `;
+    return;
+  }
+
+  const errHtml = errText
+    ? `<div class="quota-error-box">${escapeHtml(errText)}</div>`
+    : "";
+
+  if (!hasData) {
+    body.innerHTML = `
+      ${errHtml}
+      <div class="quota-empty-card">
+        <div class="quota-group-name">${loading ? "正在查询官方额度…" : "手动查询账号额度"}</div>
+        <div class="ctx-note">
+          ${
+            loading
+              ? "正在调用官方 agy usage --json（通常需 5–8 秒，不消耗 Token）…"
+              : "仅在您点击查询时调用一次官方只读命令 agy usage --json，不自动轮询、不消耗 Token。"
+          }
+        </div>
+        <button type="button" id="quota-refresh-btn" class="btn-primary btn-block" ${loading ? "disabled" : ""}>
+          ${loading ? "查询中…" : "立即查询额度"}
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  const cardsHtml = groups
+    .map((g) => {
+      const bucketsHtml = (g.buckets || [])
+        .map((b) => {
+          const pct = Math.max(0, Math.min(100, Number(b.remaining_percent ?? 0)));
+          const levelCls = pct <= 20 ? "danger" : pct <= 50 ? "warn" : "";
+          const pctText = Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+          return `
+            <div class="quota-bucket">
+              <div class="quota-bucket-row">
+                <span class="quota-bucket-label">${escapeHtml(formatQuotaWindowLabel(b))}</span>
+                <span class="quota-bucket-pct ${levelCls}">${escapeHtml(pctText)}</span>
+              </div>
+              <div class="quota-bar ${levelCls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+              <div class="quota-bucket-reset">${escapeHtml(formatQuotaResetLine(b))}</div>
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="quota-group-card">
+          <div class="quota-group-head">
+            <div class="quota-group-name">${escapeHtml(g.name || "模型池")}</div>
+            ${
+              g.description
+                ? `<div class="quota-group-desc">${escapeHtml(g.description)}</div>`
+                : ""
+            }
+          </div>
+          ${bucketsHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  body.innerHTML = `
+    <div class="quota-toolbar">
+      <span class="quota-meta">${escapeHtml(formatQuotaFetchedAt(snap?.fetched_at))}</span>
+      <button type="button" id="quota-refresh-btn" class="btn-primary btn-sm" ${loading ? "disabled" : ""}>
+        ${loading ? "查询中…" : "手动刷新"}
+      </button>
+    </div>
+    ${errHtml}
+    ${cardsHtml}
+    <div class="ctx-note">数据来源：官方 <code>agy usage --json</code>（仅手动触发，无自动轮询，不消耗 Token）。</div>
+  `;
+}
+
+async function openQuotaModal() {
+  const modal = $("quota-modal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  renderQuotaModal();
+  try {
+    const snap = await api("/api/quota");
+    state.quotaSnapshot = snap;
+    if (typeof snap.available === "boolean") {
+      state.canCheckQuota = snap.available;
+    }
+    renderQuotaModal();
+  } catch (err) {
+    state.quotaSnapshot = {
+      ...(state.quotaSnapshot || {}),
+      available: state.canCheckQuota,
+      error: err.message || "读取额度状态失败",
+    };
+    renderQuotaModal();
+  }
+}
+
+async function refreshQuotaManual() {
+  if (state.quotaLoading) return;
+  state.quotaLoading = true;
+  if (state.quotaSnapshot) {
+    state.quotaSnapshot = { ...state.quotaSnapshot, error: null };
+  }
+  renderQuotaModal();
+  try {
+    const snap = await api("/api/quota/refresh", { method: "POST", body: "{}" });
+    state.quotaSnapshot = snap;
+    if (typeof snap.available === "boolean") {
+      state.canCheckQuota = snap.available;
+    }
+    if (snap.from_cache && snap.cooldown_remaining_sec > 0) {
+      showToast(`刚刚已查询，${snap.cooldown_remaining_sec}s 后可再次刷新`, 2200);
+    } else {
+      showToast("额度已更新", 1500);
+    }
+  } catch (err) {
+    state.quotaSnapshot = {
+      ...(state.quotaSnapshot || {}),
+      available: state.canCheckQuota,
+      error: err.message || "查询额度失败",
+    };
+    showToast(err.message || "查询额度失败", 2600);
+  } finally {
+    state.quotaLoading = false;
+    renderQuotaModal();
+  }
 }
 
 function updateLoadMore(detail) {
@@ -2622,24 +2849,40 @@ function bindSheetTextarea(textareaId, formId) {
 // ---------------------------------------------------------------------------
 
 function bindEvents() {
-  $("theme-btn").addEventListener("click", toggleTheme);
-  $("refresh-list-btn").addEventListener("click", () => {
+  $("list-menu-btn")?.addEventListener("click", openListMenuModal);
+  $("list-act-theme")?.addEventListener("click", () => {
+    toggleTheme();
+    $("list-menu-modal")?.classList.add("hidden");
+  });
+  $("list-act-refresh")?.addEventListener("click", () => {
+    $("list-menu-modal")?.classList.add("hidden");
     loadConversations(false);
     showToast("已刷新", 1200);
   });
-  $("open-new-btn").addEventListener("click", openNewModal);
-  $("toggle-search-btn").addEventListener("click", () => {
+  $("list-act-search")?.addEventListener("click", () => {
+    $("list-menu-modal")?.classList.add("hidden");
     const row = $("search-row");
-    const isHidden = row.classList.toggle("hidden");
-    $("toggle-search-btn").classList.toggle("active", !isHidden || Boolean(state.searchQuery));
-    if (!isHidden) {
+    const isOpen = !row.classList.contains("hidden");
+    if (isOpen || state.searchQuery) {
+      row.classList.add("hidden");
+      if (state.searchQuery) {
+        $("search-input").value = "";
+        state.searchQuery = "";
+        loadConversations(false);
+      }
+    } else {
+      row.classList.remove("hidden");
       $("search-input").focus();
-    } else if (state.searchQuery) {
-      $("search-input").value = "";
-      state.searchQuery = "";
-      loadConversations(false);
+    }
+    syncListMenuIndicator();
+  });
+  $("quota-btn")?.addEventListener("click", openQuotaModal);
+  $("quota-modal-body")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("#quota-refresh-btn")) {
+      refreshQuotaManual();
     }
   });
+  $("open-new-btn").addEventListener("click", openNewModal);
   $("mark-all-read-btn").addEventListener("click", async () => {
     try {
       await api("/api/conversations/mark-all-read", { method: "POST", body: "{}" });
@@ -2843,7 +3086,7 @@ function bindEvents() {
       inp.focus();
     } else {
       $("search-row").classList.add("hidden");
-      $("toggle-search-btn").classList.remove("active");
+      syncListMenuIndicator();
     }
   });
 
@@ -3233,6 +3476,8 @@ function bindEvents() {
       "image-lightbox",
       "handoff-modal",
       "project-modal",
+      "list-menu-modal",
+      "quota-modal",
       "ctx-modal",
       "action-modal",
       "artifacts-modal",
@@ -3269,6 +3514,8 @@ function bindEvents() {
       "image-lightbox",
       "handoff-modal",
       "project-modal",
+      "list-menu-modal",
+      "quota-modal",
       "ctx-modal",
       "action-modal",
       "artifacts-modal",
@@ -3293,7 +3540,7 @@ function bindEvents() {
         state.searchQuery = "";
         loadConversations(false);
       } else {
-        $("toggle-search-btn").classList.remove("active");
+        syncListMenuIndicator();
       }
       return true;
     }
@@ -3391,6 +3638,9 @@ async function bootstrapAuth() {
     if (me.capabilities && typeof me.capabilities.can_stop === "boolean") {
       state.canStop = me.capabilities.can_stop;
     }
+    if (me.capabilities && typeof me.capabilities.can_check_quota === "boolean") {
+      state.canCheckQuota = me.capabilities.can_check_quota;
+    }
     hideAuthGate();
     return true;
   }
@@ -3405,6 +3655,7 @@ function bindAuthAndNativeControls() {
   if (settingsBtn && typeof window.AndroidBridge?.openServerSettings === "function") {
     settingsBtn.classList.remove("hidden");
     settingsBtn.addEventListener("click", () => {
+      $("list-menu-modal")?.classList.add("hidden");
       try {
         window.AndroidBridge.openServerSettings();
       } catch {}

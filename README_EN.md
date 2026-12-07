@@ -19,6 +19,7 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 - **New Conversations & Context Handoff**: Monitor token usage & cache hit rate and trigger automated desktop-side context handoff to a fresh session.
 - **Android Background Alerts**: Native SSE watch service pushes Android notifications when a turn finishes, asks a question, or hits an error.
 - **Remote Emergency Stop (Optional Hook)**: Stop running conversations and subagents from your phone via official lifecycle hooks.
+- **On-Demand Quota Check (Optional CLI)**: Manually check 5-hour & weekly quota remaining and reset times via official read-only `agy usage --json` (no OAuth credential access, no auto-polling).
 - **Random Access Token by Default**: Auto-generated access token prevents unauthorized access on shared networks (can be disabled by clearing `BOARD_ACCESS_TOKEN`).
 - **Minimal Footprint**: Pure Python 3.9+ stdlib server, dependency-free frontend, and a ~420 KB native Android APK (no Gradle required).
 

@@ -19,6 +19,7 @@
 - **跨项目新建会话 & 上下文一键接力**：随时监控当前上下文占用与缓存命中率，支持桌面端后台自动总结交接并开启 0% 上下文新会话。
 - **后台推送提醒（Android）**：会话推理完成、`ask_question` 等待确认或发生错误时，Android 后台服务推送系统通知，点击直达对应会话。
 - **手机远程急停（可选 Hook）**：通过官方 `PreInvocation` / `PostInvocation` Hook 实现一键急停正在运行的会话及子代理。
+- **手动查询账号额度（可选 CLI）**：通过官方只读子命令 `agy usage --json` 手动按需查看 5 小时 / 每周限额剩余与重置时间，不读取 OAuth 凭据，无自动轮询。
 - **默认随机访问口令（可关闭）**：安装脚本默认生成高强度随机 Access Token，防止局域网/共享组网下被他人误连或越权操作；个人独享私网时可随时清空关闭。
 - **极简零依赖**：服务端仅依赖 Python 3.9+ 标准库；Android APK 无第三方依赖，体积极小（~420 KB）。
 
@@ -80,6 +81,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 | `BOARD_ACCESS_TOKEN` | 访问口令。**留空字符串 `""` 即可关闭鉴权** | 安装时随机生成 |
 | `BOARD_ALLOW_ALL_INTERFACES` | 设为 `1` 时允许绑定 `0.0.0.0`（硬性要求 `BOARD_ACCESS_TOKEN` 非空） | `0` |
 | `BOARD_IGNORE_SYSTEM_PATTERNS` | 逗号分隔的额外系统消息忽略关键词（可选） | `""` |
+| `BOARD_AGY_BIN` | 官方 `agy` CLI 可执行文件路径，用于手动额度查询（可选） | 自动探测 |
 
 - **鉴权机制**：支持 `Authorization: Bearer <token>`（Android 原生上传与后台 SSE 通知）以及 `HttpOnly; SameSite=Lax` Cookie（WebView 与浏览器会话）。
 - **禁止无保护监听公网**：严禁在无口令情况下暴露到公网或不可信局域网。

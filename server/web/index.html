@@ -22,10 +22,14 @@
           <span class="brand-title">AGY Remote</span>
         </div>
         <div class="topbar-actions">
-          <button id="server-settings-btn" class="icon-btn hidden" title="服务器设置" aria-label="服务器设置">⚙</button>
-          <button id="toggle-search-btn" class="icon-btn" title="搜索" aria-label="搜索">⌕</button>
-          <button id="refresh-list-btn" class="icon-btn" title="刷新" aria-label="刷新">↻</button>
-          <button id="theme-btn" class="icon-btn" title="切换主题" aria-label="切换主题">◐</button>
+          <button id="quota-btn" class="icon-btn" title="账号额度" aria-label="账号额度">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 20V10"></path>
+              <path d="M18 20V4"></path>
+              <path d="M6 20v-4"></path>
+            </svg>
+          </button>
+          <button id="list-menu-btn" class="icon-btn" title="更多功能" aria-label="更多功能">⋯</button>
           <button id="open-new-btn" class="btn-primary btn-sm">+ 新建</button>
         </div>
       </header>
@@ -324,6 +328,33 @@
         <button type="button" class="icon-btn" data-close="ctx-modal">✕</button>
       </div>
       <div id="ctx-modal-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- ACCOUNT QUOTA SHEET (Manual Query Only) -->
+  <div id="quota-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>账号额度</h3>
+        <button type="button" class="icon-btn" data-close="quota-modal">✕</button>
+      </div>
+      <div id="quota-modal-body" class="sheet-body quota-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- LIST MORE MENU SHEET -->
+  <div id="list-menu-modal" class="modal-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3>更多功能</h3>
+        <button type="button" class="icon-btn" data-close="list-menu-modal">✕</button>
+      </div>
+      <div class="sheet-body action-list">
+        <button type="button" id="list-act-search" class="action-item">搜索会话</button>
+        <button type="button" id="list-act-refresh" class="action-item">刷新会话列表</button>
+        <button type="button" id="list-act-theme" class="action-item">切换外观主题</button>
+        <button type="button" id="server-settings-btn" class="action-item hidden">服务器设置</button>
+      </div>
     </div>
   </div>
 
