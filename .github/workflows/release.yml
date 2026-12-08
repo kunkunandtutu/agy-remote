@@ -45,10 +45,35 @@ jobs:
           sha256sum *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          changelog = Path("CHANGELOG.md")
+          out = Path("/tmp/release_notes.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              m = re.search(pattern, text)
+              if m:
+                  notes = m.group(1).strip()
+          out.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for {tag}")
+          PY
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }}
+          body_path: /tmp/release_notes.md
           generate_release_notes: true
           files: |
             android/dist/*.apk

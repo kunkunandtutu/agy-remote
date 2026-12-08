@@ -35,7 +35,7 @@ from typing import Any
 # Paths & Runtime Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 HOME_DIR = Path.home()
