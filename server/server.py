@@ -35,7 +35,7 @@ from typing import Any
 # Paths & Runtime Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 HOME_DIR = Path.home()
@@ -183,6 +183,13 @@ def _compact_single_line(text: str, limit: int = 90) -> str:
     if len(s) > limit:
         return s[: max(1, limit - 1)].rstrip() + "…"
     return s
+
+
+def _ask_question_raw(tc: Any) -> Any:
+    if not isinstance(tc, dict):
+        return None
+    args = tc.get("args")
+    return args.get("questions") if isinstance(args, dict) else None
 
 
 def _parse_ask_questions_raw(raw_val: Any) -> list[dict[str, Any]]:
@@ -1629,6 +1636,123 @@ def _truncate(text: str, limit: int = 2400) -> str:
     return text[:limit] + f"\n… (已截断，原长 {len(text)} 字符)"
 
 
+_TOOL_REF_RE = re.compile(r"^tc:(\d{1,8}):(\d{1,10}):(args|content|error)(?::(\d{1,4}))?$")
+_TOOL_TRUNC_MARKER_RE = re.compile(r"<truncated\b[^>]*>")
+
+
+def _make_tool_ref(
+    line_idx: int, step_idx: Any, field: str, call_idx: int | None = None
+) -> str:
+    if not isinstance(line_idx, int) or line_idx < 0:
+        return ""
+    if not isinstance(step_idx, int) or step_idx < 0:
+        return ""
+    if field == "args":
+        if call_idx is None or call_idx < 0:
+            return ""
+        return f"tc:{line_idx}:{step_idx}:args:{call_idx}"
+    if field in ("content", "error"):
+        return f"tc:{line_idx}:{step_idx}:{field}"
+    return ""
+
+
+def _parse_tool_ref(raw_ref: str) -> dict[str, Any] | None:
+    m = _TOOL_REF_RE.match(raw_ref or "")
+    if not m:
+        return None
+    field = m.group(3)
+    call_idx = int(m.group(4)) if m.group(4) is not None else None
+    if field == "args" and call_idx is None:
+        return None
+    if field != "args" and call_idx is not None:
+        return None
+    return {
+        "line_idx": int(m.group(1)),
+        "step_index": int(m.group(2)),
+        "field": field,
+        "call_idx": call_idx,
+    }
+
+
+def _tool_args_text(args: Any) -> str:
+    if not args:
+        return ""
+    try:
+        return json.dumps(args, ensure_ascii=False)
+    except Exception:
+        return str(args)
+
+
+def _parse_update_steps(steps: Any) -> list[Any]:
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except Exception:
+            return []
+    return steps if isinstance(steps, list) else []
+
+
+def _normalize_todos(steps: list[Any]) -> list[dict[str, str]]:
+    todos: list[dict[str, str]] = []
+    for entry in steps:
+        if not isinstance(entry, dict):
+            continue
+        raw_text = entry.get("title") if entry.get("title") is not None else entry.get("text")
+        text = str(raw_text or "").strip()
+        if not text:
+            continue
+        raw_status = str(entry.get("status") or "").strip().lower()
+        if raw_status in ("completed", "done"):
+            status = "completed"
+        elif raw_status == "in_progress":
+            status = "in_progress"
+        elif raw_status == "failed":
+            status = "failed"
+        else:
+            status = "pending"
+        todos.append({"text": text, "status": status})
+    return todos
+
+
+def _format_todos_content(todos: list[dict[str, str]]) -> str:
+    lines = []
+    for todo in todos:
+        mark = (
+            "[x]"
+            if todo["status"] == "completed"
+            else "[~]"
+            if todo["status"] == "in_progress"
+            else "[!]"
+            if todo["status"] == "failed"
+            else "[ ]"
+        )
+        lines.append(f"{mark} {todo['text']}")
+    return "待办：\n" + "\n".join(lines)
+
+
+def _find_full_record_streamed(
+    full_path: Path, step_idx_val: Any, etype_val: str
+) -> dict[str, Any] | None:
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    fo = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    isinstance(fo, dict)
+                    and fo.get("step_index") == step_idx_val
+                    and fo.get("type") == etype_val
+                ):
+                    return fo
+    except OSError:
+        return None
+    return None
+
+
 def _clean_user_content(raw: str) -> str:
     m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw or "")
     if m:
@@ -1692,30 +1816,67 @@ def _parse_transcript_items(
     st = tpath.stat()
     raw_lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
     full_path = tpath.with_name("transcript_full.jsonl")
-    full_lines: list[str] | None = None
+    full_fh: Any = None
+    full_next_idx = 0
+    full_eof = False
+    full_window: dict[int, Any] = {}
+
+    def _close_full_fh() -> None:
+        nonlocal full_fh
+        if full_fh is not None:
+            try:
+                full_fh.close()
+            except OSError:
+                pass
+            full_fh = None
+
+    def _fill_full_window(upto_idx: int) -> None:
+        nonlocal full_fh, full_next_idx, full_eof
+        if full_eof:
+            return
+        if full_fh is None:
+            if not full_path.is_file():
+                full_eof = True
+                return
+            try:
+                full_fh = full_path.open("r", encoding="utf-8", errors="replace")
+            except OSError:
+                full_eof = True
+                return
+        while full_next_idx <= upto_idx:
+            line = full_fh.readline()
+            if not line:
+                full_eof = True
+                break
+            fo: Any = None
+            if line.strip():
+                try:
+                    fo = json.loads(line)
+                except Exception:
+                    fo = None
+            full_window[full_next_idx] = fo
+            full_next_idx += 1
+        cutoff = upto_idx - 10
+        if cutoff > 0:
+            for old_idx in [k for k in full_window if k < cutoff]:
+                del full_window[old_idx]
 
     def _hydrate_full_record(line_idx: int, step_idx_val: int, etype_val: str) -> dict[str, Any] | None:
-        nonlocal full_lines
-        if not full_path.exists():
+        if not full_path.is_file():
             return None
-        if full_lines is None:
-            try:
-                full_lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                full_lines = []
-        if not full_lines:
-            return None
+        if full_next_idx <= line_idx + 5 and not full_eof:
+            _fill_full_window(line_idx + 5)
         candidates = [line_idx] + [
             j for delta in range(1, 6) for j in (line_idx - delta, line_idx + delta)
         ]
         for j in candidates:
-            if 0 <= j < len(full_lines):
-                try:
-                    fo = json.loads(full_lines[j])
-                except Exception:
-                    continue
-                if fo.get("step_index") == step_idx_val and fo.get("type") == etype_val:
-                    return fo
+            fo = full_window.get(j)
+            if (
+                isinstance(fo, dict)
+                and fo.get("step_index") == step_idx_val
+                and fo.get("type") == etype_val
+            ):
+                return fo
         return None
 
     def _hydrate_full_content(line_idx: int, step_idx_val: int, etype_val: str, fallback: str) -> str:
@@ -1725,6 +1886,41 @@ def _parse_transcript_items(
             if isinstance(full_c, str) and full_c:
                 return full_c[:200000]
         return fallback
+
+    def _todo_items_for_turn(
+        tcalls_raw: list[Any], line_idx: int, step_idx_val: Any, created_at_val: str
+    ) -> list[dict[str, Any]]:
+        todo_items: list[dict[str, Any]] = []
+        for call_idx, tc in enumerate(tcalls_raw):
+            if not isinstance(tc, dict) or tc.get("name") != "update_steps":
+                continue
+            args_obj = tc.get("args")
+            steps_raw = args_obj.get("steps") if isinstance(args_obj, dict) else None
+            if isinstance(steps_raw, str) and "<truncated" in steps_raw:
+                steps_raw = None
+            todos = _normalize_todos(_parse_update_steps(steps_raw))
+            if not todos:
+                full_obj = _hydrate_full_record(line_idx, step_idx_val, "PLANNER_RESPONSE")
+                full_tcs = (full_obj or {}).get("tool_calls")
+                if isinstance(full_tcs, list) and call_idx < len(full_tcs):
+                    full_tc = full_tcs[call_idx]
+                    if isinstance(full_tc, dict) and full_tc.get("name") == "update_steps":
+                        full_args = full_tc.get("args")
+                        full_steps = full_args.get("steps") if isinstance(full_args, dict) else None
+                        todos = _normalize_todos(_parse_update_steps(full_steps))
+            if not todos:
+                continue
+            todo_items.append(
+                {
+                    "kind": "system",
+                    "event_type": "todo",
+                    "step_index": step_idx_val,
+                    "content": _format_todos_content(todos),
+                    "todos": todos,
+                    "created_at": created_at_val,
+                }
+            )
+        return todo_items
 
     def _close_open_ask_questions(answer_text: str = "", intercepted: bool = False) -> None:
         if current_assistant is None:
@@ -1753,6 +1949,7 @@ def _parse_transcript_items(
 
     items: list[dict[str, Any]] = []
     current_assistant: dict[str, Any] | None = None
+    pending_single_pair: tuple[int, int, dict[str, Any]] | None = None
 
     last_model = ""
     last_in = 0
@@ -1776,11 +1973,19 @@ def _parse_transcript_items(
             obj = json.loads(line)
         except Exception:
             continue
+        if not isinstance(obj, dict):
+            continue
 
         etype = obj.get("type", "")
+        if pending_single_pair is not None and (
+            line_idx != pending_single_pair[0] + 1 or etype != "GENERIC"
+        ):
+            pending_single_pair = None
         step_idx = obj.get("step_index", 0)
         created_at = obj.get("created_at", "")
         content = obj.get("content") or ""
+        if not isinstance(content, str):
+            content = str(content)
         trunc_fields = obj.get("truncated_fields") or []
         if etype in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE") and (
             "content" in trunc_fields or "<truncated " in content
@@ -1829,7 +2034,7 @@ def _parse_transcript_items(
                 isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tcalls_raw
             ):
                 needs_full_tc = "tool_calls" in trunc_fields or any(
-                    "<truncated " in str((tc.get("args") or {}).get("questions") or "")
+                    "<truncated " in str(_ask_question_raw(tc) or "")
                     for tc in tcalls_raw
                     if isinstance(tc, dict) and tc.get("name") == "ask_question"
                 )
@@ -1838,15 +2043,17 @@ def _parse_transcript_items(
                     if full_obj and isinstance(full_obj.get("tool_calls"), list):
                         tcalls_raw = full_obj["tool_calls"]
 
+            # AGY transcript has no call_id; a single call followed by one
+            # immediate GENERIC result is unambiguous. Parallel calls may
+            # complete out of declaration order, so leave them unpaired and
+            # rely on step_index ordering instead of guessing.
             tcalls = []
             ask_q_blocks: list[dict[str, Any]] = []
-            for tc in tcalls_raw:
+            for call_idx, tc in enumerate(tcalls_raw):
                 if isinstance(tc, dict):
                     tc_name = tc.get("name", "tool")
                     if tc_name == "ask_question":
-                        parsed_qs = _parse_ask_questions_raw(
-                            (tc.get("args") or {}).get("questions")
-                        )
+                        parsed_qs = _parse_ask_questions_raw(_ask_question_raw(tc))
                         if parsed_qs:
                             ask_q_blocks.append(
                                 {
@@ -1860,21 +2067,26 @@ def _parse_transcript_items(
                             {
                                 "name": tc_name,
                                 "args": f"({len(parsed_qs)} 个提问，见下方卡片)" if parsed_qs else "",
+                                "step_index": step_idx,
                             }
                         )
                         continue
-                    args_str = ""
-                    if tc.get("args"):
-                        try:
-                            args_str = _truncate(
-                                json.dumps(tc["args"], ensure_ascii=False), 500
-                            )
-                        except Exception:
-                            args_str = _truncate(str(tc["args"]), 500)
-                    tcalls.append({"name": tc_name, "args": args_str})
+                    args_text = _tool_args_text(tc.get("args"))
+                    call_entry: dict[str, Any] = {
+                        "name": tc_name,
+                        "args": _truncate(args_text, 500),
+                        "step_index": step_idx,
+                    }
+                    if (len(args_text) > 500 or _TOOL_TRUNC_MARKER_RE.search(args_text)
+                            or ("tool_calls" in trunc_fields and len(tcalls_raw) == 1)):
+                        args_ref = _make_tool_ref(line_idx, step_idx, "args", call_idx)
+                        if args_ref:
+                            call_entry["args_ref"] = args_ref
+                    tcalls.append(call_entry)
 
             thinking = _truncate(obj.get("thinking") or "", 4000)
             has_visible_text = bool(content.strip())
+            todo_items = _todo_items_for_turn(tcalls_raw, line_idx, step_idx, created_at)
 
             # Merge consecutive silent tool-only assistant turns into one card
             if (
@@ -1902,6 +2114,16 @@ def _parse_transcript_items(
                     current_assistant["output_tokens"] = (
                         current_assistant.get("output_tokens") or 0
                     ) + out_tok
+                if todo_items:
+                    items.extend(todo_items)
+                if (
+                    len(tcalls_raw) == 1
+                    and isinstance(step_idx, int)
+                    and len(tcalls) == 1
+                    and isinstance(tcalls_raw[0], dict)
+                    and tcalls_raw[0].get("name") != "ask_question"
+                ):
+                    pending_single_pair = (line_idx, step_idx, tcalls[0])
                 continue
 
             node = {
@@ -1922,6 +2144,16 @@ def _parse_transcript_items(
             }
             items.append(node)
             current_assistant = node
+            if todo_items:
+                items.extend(todo_items)
+            if (
+                len(tcalls_raw) == 1
+                and isinstance(step_idx, int)
+                and len(tcalls) == 1
+                and isinstance(tcalls_raw[0], dict)
+                and tcalls_raw[0].get("name") != "ask_question"
+            ):
+                pending_single_pair = (line_idx, step_idx, tcalls[0])
 
         elif etype == "GENERIC":
             err = obj.get("error") or ""
@@ -1930,23 +2162,42 @@ def _parse_transcript_items(
             ):
                 err_str = str(err) if err else ""
                 is_intercepted = (ASK_DENY_MARKER in content) or (ASK_DENY_MARKER in err_str)
-                ans_text = _extract_ask_answer(content)
-                fallback_ans = ans_text or _truncate(content, 800) or _truncate(err_str, 800)
-                _close_open_ask_questions(
-                    "" if is_intercepted else fallback_ans,
-                    intercepted=is_intercepted,
-                )
-            summary_text = _truncate(content, 1600)
-            if current_assistant is not None:
-                if summary_text or err:
-                    current_assistant["tool_results"].append(
-                        {
-                            "step_index": step_idx,
-                            "content": summary_text,
-                            "error": _truncate(str(err), 800) if err else "",
-                            "status": obj.get("status") or "",
-                        }
+                # A parallel GENERIC has no call ID. Only an explicit denial
+                # identifies the question; never copy a sibling tool's response.
+                if is_intercepted:
+                    _close_open_ask_questions(intercepted=True)
+                elif len(current_assistant["tool_calls"]) == 1:
+                    _close_open_ask_questions(
+                        _extract_ask_answer(content) or _truncate(err_str, 800)
                     )
+            summary_text = _truncate(content, 1600)
+            err_raw = str(err) if err else ""
+            if current_assistant is not None:
+                if summary_text or err or "content" in trunc_fields or "error" in trunc_fields:
+                    result_entry: dict[str, Any] = {
+                        "step_index": step_idx,
+                        "content": summary_text,
+                        "error": _truncate(err_raw, 800) if err_raw else "",
+                        "status": obj.get("status") or "",
+                    }
+                    if (
+                        pending_single_pair is not None
+                        and pending_single_pair[0] + 1 == line_idx
+                        and pending_single_pair[1] + 1 == step_idx
+                    ):
+                        pair_id = f"agy:{pending_single_pair[0]}:0"
+                        pending_single_pair[2]["pair_id"] = pair_id
+                        result_entry["pair_id"] = pair_id
+                    if len(content) > 1600 or "content" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(content):
+                        content_ref = _make_tool_ref(line_idx, step_idx, "content")
+                        if content_ref:
+                            result_entry["content_ref"] = content_ref
+                    if len(err_raw) > 800 or "error" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(err_raw):
+                        error_ref = _make_tool_ref(line_idx, step_idx, "error")
+                        if error_ref:
+                            result_entry["error_ref"] = error_ref
+                    current_assistant["tool_results"].append(result_entry)
+                pending_single_pair = None
             elif err:
                 items.append(
                     {
@@ -2039,6 +2290,8 @@ def _parse_transcript_items(
                     }
                 )
 
+    _close_full_fh()
+
     ctx_limit = _context_limit_for_model(last_model)
     last_total = last_in + last_cache
     ctx_tokens = None if just_compacted else last_total
@@ -2082,6 +2335,110 @@ def _parse_transcript_items(
         {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns},
         context_stats,
     )
+
+
+def get_tool_text(cid: str, raw_ref: str) -> tuple[int, dict[str, Any]]:
+    if not UUID_RE.match(cid):
+        return 400, {"error": "无效的会话 ID"}
+    ref = _parse_tool_ref(raw_ref)
+    if ref is None:
+        return 400, {"error": "无效的 ref 参数"}
+    tpath = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.is_file():
+        return 404, {"error": "引用内容不存在或已失效"}
+    line_idx = ref["line_idx"]
+    step_idx_val = ref["step_index"]
+    rec = None
+    try:
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for cur_idx, line in enumerate(fh):
+                if cur_idx != line_idx:
+                    continue
+                if line.strip():
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        rec = None
+                break
+    except OSError:
+        return 404, {"error": "引用内容不存在或已失效"}
+    expected_type = "PLANNER_RESPONSE" if ref["field"] == "args" else "GENERIC"
+    if (
+        not isinstance(rec, dict)
+        or rec.get("type") != expected_type
+        or rec.get("step_index") != step_idx_val
+    ):
+        return 404, {"error": "引用内容不存在或已失效"}
+
+    field = ref["field"]
+    if field == "args":
+        call_idx = int(ref["call_idx"])
+
+        def _call_is_ask_question(record: Any) -> bool:
+            if not isinstance(record, dict):
+                return False
+            tcs = record.get("tool_calls")
+            if not isinstance(tcs, list) or not (0 <= call_idx < len(tcs)):
+                return False
+            tc = tcs[call_idx]
+            return isinstance(tc, dict) and tc.get("name") == "ask_question"
+
+        if _call_is_ask_question(rec):
+            return 404, {"error": "引用内容不存在或已失效"}
+
+        def _extract_field(record: Any) -> str | None:
+            if not isinstance(record, dict):
+                return None
+            tcs = record.get("tool_calls")
+            if not isinstance(tcs, list) or not (0 <= call_idx < len(tcs)):
+                return None
+            tc = tcs[call_idx]
+            if not isinstance(tc, dict) or tc.get("name") == "ask_question":
+                return None
+            return _tool_args_text(tc.get("args"))
+
+        trunc_key = "tool_calls"
+    else:
+        key = "content" if field == "content" else "error"
+
+        def _extract_field(record: Any) -> str | None:
+            if not isinstance(record, dict) or key not in record:
+                return None
+            value = record.get(key)
+            if value is None:
+                return ""
+            return value if isinstance(value, str) else str(value)
+
+        trunc_key = key
+
+    rec_trunc = rec.get("truncated_fields")
+    rec_trunc = rec_trunc if isinstance(rec_trunc, list) else []
+    transcript_text = _extract_field(rec)
+    transcript_uncertain = (
+        transcript_text is None
+        or trunc_key in rec_trunc
+        or bool(_TOOL_TRUNC_MARKER_RE.search(transcript_text))
+    )
+    if not transcript_uncertain:
+        return 200, {"text": transcript_text, "truncated": False}
+
+    full_rec: dict[str, Any] | None = None
+    full_path = tpath.with_name("transcript_full.jsonl")
+    if full_path.is_file():
+        full_rec = _find_full_record_streamed(full_path, step_idx_val, expected_type)
+    if field == "args" and _call_is_ask_question(full_rec):
+        return 404, {"error": "引用内容不存在或已失效"}
+    full_text = _extract_field(full_rec) if full_rec is not None else None
+    if full_text is not None:
+        full_trunc = full_rec.get("truncated_fields")
+        full_trunc = full_trunc if isinstance(full_trunc, list) else []
+        truncated = (trunc_key in full_trunc) or bool(
+            _TOOL_TRUNC_MARKER_RE.search(full_text)
+        )
+        return 200, {"text": full_text, "truncated": truncated}
+    if transcript_text is not None:
+        return 200, {"text": transcript_text, "truncated": True}
+    return 404, {"error": "引用内容不存在或已失效"}
 
 
 def list_artifacts(cid: str) -> list[dict[str, Any]]:
@@ -3722,7 +4079,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         # Static PWA assets & HTML shell (public, API data protected by token)
         if not path.startswith("/api/"):
-            if path in ("/", "/index.html", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/styles.css", "/app.js"):
+            if path in ("/", "/index.html", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/styles.css", "/app.js", "/process.js"):
                 self._serve_static(path)
                 return
             self._serve_static("/index.html")
@@ -3827,6 +4184,17 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "接力任务不存在"})
                 return
             self._send_json(200, {"job": job})
+            return
+
+        m_tool_text = re.match(r"^/api/conversations/([^/]+)/tool-text$", path)
+        if m_tool_text:
+            cid = m_tool_text.group(1)
+            if not UUID_RE.match(cid):
+                self._send_json(400, {"error": "无效的会话 ID"})
+                return
+            ref_raw = (qs.get("ref") or [""])[0].strip()
+            status_code, payload = get_tool_text(cid, ref_raw)
+            self._send_json(status_code, payload)
             return
 
         # /api/conversations/<cid> or /api/conversations/<cid>/artifacts/<name>

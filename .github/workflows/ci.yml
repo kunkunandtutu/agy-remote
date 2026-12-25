@@ -28,8 +28,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Syntax check web/app.js
-        run: node --check server/web/app.js
+      - name: Check dashboard scripts and conversation rendering
+        run: |
+          node --check server/web/app.js
+          node --test tests/board-process.test.mjs
 
   android-build:
     runs-on: ubuntu-latest

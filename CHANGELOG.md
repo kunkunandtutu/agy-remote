@@ -2,6 +2,26 @@
 
 All notable changes to **AGY Remote** are documented in this file.
 
+## [v1.2.0] - 2026-12-25
+
+### 中文更新日志
+
+- 会话运行时展开当前进度，回复完成后自动收起。点「过程」即可回看中间消息、思考和工具记录。使用 `update_steps` 的会话还会显示任务清单、状态图标和完成数。
+- 工具参数和输出按步骤排列，能确定对应关系时合并显示。点「查看完整内容」按需读取和复制原始记录。来源仍有截断时会明确提示。
+- 过程与表格支持全屏阅读。子代理栏默认收起，上翻时缩小输入区，正文与进展使用 14.5px 字号。去掉底部的普通运行提示，保留待确认和急停状态。
+
+### English highlights
+
+- Follow the active turn as it runs. Completed turns fold their progress automatically. Sessions that use `update_steps` show a checklist with status icons and completion counts.
+- Review tool calls in order, with results attached when the match is clear. Load and copy longer records on demand. The dashboard flags incomplete source records.
+- Read tables and progress full screen. The subagent strip starts collapsed, and scrolling up minimizes the composer. Prompts and stop controls remain available.
+
+### 升级说明 / Upgrade notes
+
+更新电脑端代码后，重新运行 `bash scripts/install.sh`（Windows 使用 `scripts\install.ps1`），然后重启 Antigravity。已有 Android 客户端可继续使用。仅更新 APK 无法启用新功能。
+
+Update the desktop checkout, rerun the installer, and restart Antigravity. Existing Android clients can keep using the updated sidecar. Installing the APK alone does not update the dashboard.
+
 ## [v1.1.0] - 2026-12-08
 
 ### 中文更新日志

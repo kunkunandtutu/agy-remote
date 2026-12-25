@@ -15,6 +15,8 @@
 ## 核心能力
 
 - **实时看板与多会话追踪**：只读访问本地 `conversation_summaries.db`、`transcript.jsonl`（超大历史分页秒开）与 Artifacts 产物；SSE 增量推送运行态（含主推理、后台任务、子代理进度）与未读标记。
+- **任务进度与过程回看**。会话使用 `update_steps` 时，清单会显示已完成、进行中和待办图标。当前轮运行时展开进展，结束后点「过程」回看。工具记录支持按需查看和复制原文，源记录不完整时会注明。
+- **手机阅读**。点「全屏」阅读过程或表格，上翻时收起输入框，点「回复消息」继续输入。子代理栏默认收起，点顶部的子代理数量展开。
 - **锁屏可用远程发消息 & 附件上传**：支持多行输入、选图/选文件上传、以及直接从手机系统「分享」图片/文档/文本到指定会话或新建会话。
 - **跨项目新建会话 & 上下文一键接力**：随时监控当前上下文占用与缓存命中率，支持桌面端后台自动总结交接并开启 0% 上下文新会话。
 - **后台推送提醒（Android）**：会话推理完成、`ask_question` 等待确认或发生错误时，Android 后台服务推送系统通知，点击直达对应会话。
@@ -94,6 +96,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```bash
 python3 -m unittest discover -s tests -v
 node --check server/web/app.js
+node --test tests/board-process.test.mjs
 ```
 
 ### 构建 Android APK（无需 Gradle）

@@ -1,4 +1,5 @@
 // AGY Remote PWA Frontend — zero external dependencies, XSS-safe Markdown
+import { conversationRows, renderActivity, renderNotice } from "./process.js?v=1.2.0";
 
 const state = {
   authenticated: false,
@@ -209,7 +210,8 @@ function execCommandCopy(str) {
     ta.style.left = "-9999px";
     ta.style.opacity = "0";
     ta.style.fontSize = "16px";
-    document.body.appendChild(ta);
+    const readers = document.querySelectorAll("dialog.board-reader[open]");
+    (readers[readers.length - 1] || document.body).appendChild(ta);
     const sel = window.getSelection ? window.getSelection() : null;
     const prevRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
     ta.focus({ preventScroll: true });
@@ -565,6 +567,7 @@ function renderMarkdown(md, depth = 0) {
       out.push(
         `<div class="md-table-block">` +
           `<div class="md-block-head"><span class="md-block-label">表格</span>` +
+          `<button type="button" class="link-btn" data-reader="table">全屏</button>` +
           `${renderCopyButton(rawTable, { label: "复制", ariaLabel: "复制表格" })}</div>` +
           `<div class="md-table-wrap"><table><thead><tr>${headers
             .map((h, ci) => `<th${alignAttr(ci)}>${renderInline(h)}</th>`)
@@ -752,6 +755,7 @@ function parseRoute() {
 
 async function syncRoute() {
   if (!state.authenticated) return;
+  document.querySelectorAll("dialog.board-reader").forEach((dialog) => dialog.close());
   const route = parseRoute();
   if (route) {
     await openDetail(route);
@@ -1086,9 +1090,15 @@ async function openDetail(cid) {
   patchLocalConversation(cid, { unread: false });
   $("list-view").classList.add("hidden");
   $("detail-view").classList.remove("hidden");
+  $("detail-view").classList.remove("reading");
+  $("detail-view").classList.add("agents-folded");
   $("handoff-banner").classList.add("hidden");
+  $("subagent-strip").classList.add("hidden");
+  $("show-agents").classList.add("hidden");
   $("subagent-panel")?.classList.add("hidden");
-  $("chat-messages").innerHTML = `<div class="empty-state">加载对话中…</div>`;
+  const msgContainer = $("chat-messages");
+  msgContainer.dataset.convId = "";
+  msgContainer.innerHTML = `<div class="empty-state">加载对话中…</div>`;
   connectSSE(cid);
 
   try {
@@ -1221,20 +1231,14 @@ function renderDetailHeader(detail) {
   dot.className = `dot ${isWaiting ? "waiting" : isStopPending ? "cancelling" : isRunning ? "running" : m.status === "cancelling" ? "cancelling" : ""}`;
 
   const banner = $("running-banner");
-  banner.classList.toggle("hidden", !isRunning && !isWaiting);
+  banner.classList.toggle("hidden", !isWaiting && !isStopPending);
   banner.classList.toggle("waiting", isWaiting);
   banner.classList.toggle("stopping", isStopPending && !isWaiting);
   const bannerTxt = $("running-banner-text");
-  if (bannerTxt) {
+  if (bannerTxt && (isWaiting || isStopPending)) {
     bannerTxt.textContent = isWaiting
       ? "桌面端正在等待你确认选项（ask_question）…"
-      : isStopPending
-      ? "已下发急停，等待当前步结束刹停…"
-      : m.status_detail === "bg_task_running"
-      ? "后台任务运行中，完成后自动继续…"
-      : m.status_detail === "subagent_running"
-      ? "子代理运行中，等待汇总返回…"
-      : "桌面端 Agent 正在处理中，实时同步…";
+      : "已下发急停，等待当前步结束刹停…";
   }
 
   const stopBtn = $("stop-conv-btn");
@@ -1255,6 +1259,12 @@ function renderDetailHeader(detail) {
   const strip = $("subagent-strip");
   const subagents = m.subagents || [];
   const links = [];
+  const folded = $("detail-view").classList.contains("agents-folded");
+  $("show-agents").classList.toggle("hidden", !folded || !subagents.length);
+  $("show-agents").textContent = `子代理 ${subagents.length}`;
+  if (subagents.length && !folded) {
+    links.push(`<button type="button" class="link-btn" data-fold-agents aria-label="收起子代理栏">收起</button>`);
+  }
   if (m.parent_conversation_id) {
     links.push(
       `<button type="button" class="pill active" data-jump-cid="${escapeHtml(m.parent_conversation_id)}">↑ 返回主会话</button>`
@@ -1276,7 +1286,7 @@ function renderDetailHeader(detail) {
       `<button type="button" class="pill" data-jump-cid="${escapeHtml(sa.id)}"><span class="dot ${saDotCls}"></span>${escapeHtml(sa.title.slice(0, 22))}${escapeHtml(toolHint)}</button>`
     );
   }
-  if (links.length) {
+  if (links.length && !(folded && subagents.length)) {
     strip.innerHTML = links.join("");
     strip.classList.remove("hidden");
   } else {
@@ -1913,57 +1923,12 @@ function renderMessageItem(item) {
       </div>`;
   }
 
+  if (item.kind === "activity") {
+    const html = renderActivity(item, { escapeHtml, renderMarkdown, renderCopyButton });
+    return `<div class="msg-row assistant process-group" data-has-body="0">${html}</div>`;
+  }
+
   if (item.kind === "assistant") {
-    const toolCalls = item.tool_calls || [];
-    const toolResults = item.tool_results || [];
-    const errCount = toolResults.filter((r) => r.error).length;
-    const hasDetails = Boolean(item.thinking) || toolCalls.length > 0 || toolResults.length > 0;
-
-    let detailsHtml = "";
-    if (hasDetails) {
-      const labelParts = [];
-      if (item.thinking) labelParts.push("思考过程");
-      if (toolCalls.length > 0) labelParts.push(`${toolCalls.length} 次工具调用`);
-      else if (toolResults.length > 0) labelParts.push(`${toolResults.length} 条执行记录`);
-      const errSpan = errCount > 0 ? `<span class="tool-err-badge">· ${errCount} 错误</span>` : "";
-
-      const blocks = [];
-      if (item.thinking) {
-        blocks.push(
-          `<div class="tool-block"><div class="tool-block-title"><span class="tool-block-title-text">Thinking</span>` +
-            `${renderCopyButton(item.thinking, { label: "复制", ariaLabel: "复制思考过程" })}</div>` +
-            `<pre>${escapeHtml(item.thinking)}</pre></div>`
-        );
-      }
-      for (const tc of toolCalls) {
-        const tcCopyBtn = tc.args
-          ? renderCopyButton(tc.args, { label: "复制", ariaLabel: `复制 ${tc.name} 参数` })
-          : "";
-        blocks.push(
-          `<div class="tool-block"><div class="tool-block-title"><span class="tool-block-title-text">⚙ ${escapeHtml(
-            tc.name
-          )}</span>${tcCopyBtn}</div>${tc.args ? `<pre>${escapeHtml(tc.args)}</pre>` : ""}</div>`
-        );
-      }
-      for (const tr of toolResults) {
-        const trBody = tr.error || tr.content || "";
-        const trCopyBtn = trBody
-          ? renderCopyButton(trBody, { label: "复制", ariaLabel: "复制工具输出" })
-          : "";
-        blocks.push(
-          `<div class="tool-block"><div class="tool-block-title"><span class="tool-block-title-text">${
-            tr.error ? "✕ 执行错误" : "↳ 工具输出"
-          } (#${tr.step_index})</span>${trCopyBtn}</div><pre>${escapeHtml(trBody)}</pre></div>`
-        );
-      }
-
-      detailsHtml = `
-        <details class="tool-details">
-          <summary><span>${labelParts.join(" · ")} ${errSpan}</span><span>▾</span></summary>
-          <div class="tool-details-body">${blocks.join("")}</div>
-        </details>`;
-    }
-
     const askBlocks = item.ask_questions || [];
     const askHtml = askBlocks
       .map((aq, aqIdx) => renderAskQuestionCard(item, aq, aqIdx))
@@ -1972,7 +1937,7 @@ function renderMessageItem(item) {
     const hasCopyableContent = Boolean(item.content && item.content.trim());
     const bodyHtml = hasCopyableContent
       ? `<div class="markdown-body">${renderMarkdown(item.content)}</div>`
-      : hasDetails || askHtml
+      : askHtml
       ? ""
       : `<div class="msg-meta">(空回复)</div>`;
 
@@ -2007,7 +1972,6 @@ function renderMessageItem(item) {
     return `
       <div class="msg-row assistant" data-has-body="${hasCopyableContent ? "1" : "0"}">
         <div class="msg-card-assistant">
-          ${detailsHtml}
           ${bodyHtml}
           ${askHtml}
         </div>
@@ -2028,6 +1992,11 @@ function renderMessageItem(item) {
   }
 
   if (item.kind === "system") {
+    if (item.event_type) return renderNotice(item, escapeHtml);
+    const message = item.content?.match(/^\[Message\] timestamp=[^\n]*? content=(.+)$/m);
+    if (message) {
+      return `<details class="msg-system"><summary>异步通知 · ${escapeHtml(message[1])}</summary><pre>${escapeHtml(item.content)}</pre></details>`;
+    }
     return `
       <details class="msg-system">
         <summary>系统 / 异步通知 (${escapeHtml(formatClock(item.created_at))})</summary>
@@ -2076,14 +2045,133 @@ function findLastReplyStartTarget(container) {
   return null;
 }
 
+function computeMessageKey(item, fallbackIdx) {
+  if (item.kind === "activity") return `grp:${item.idx ?? item.step_index ?? fallbackIdx}`;
+  if (item.idx !== undefined && item.idx !== null) return `${item.kind || ""}:idx:${item.idx}`;
+  if (item.seq_start != null) return `${item.kind || ""}:seq:${item.seq_start}`;
+  return `${item.kind || ""}:${fallbackIdx}:${item.step_index ?? ""}`;
+}
+
+function hashTextSig(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x01000193);
+  }
+  return `${str.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function computeMessageSig(item) {
+  const cid = state.activeConvId || "";
+  let askSelPart = "";
+  if (item.ask_questions && item.ask_questions.length) {
+    askSelPart = item.ask_questions
+      .map((aq, aqIdx) => {
+        if (aq?.answered) return "";
+        const cardKey = getAskCardKey(cid, aq?.step_index || item.step_index, aqIdx);
+        return JSON.stringify(state.askSelections[cardKey] || null);
+      })
+      .join("|");
+  }
+  return hashTextSig(JSON.stringify(item) + (askSelPart ? `#${askSelPart}` : ""));
+}
+
+function createMessageElement(item, key, sig) {
+  const html = renderMessageItem(item).trim();
+  if (!html) return null;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  const el = tpl.content.firstElementChild;
+  if (!el) return null;
+  el.dataset.msgKey = key;
+  el._msgSig = sig;
+  return el;
+}
+
+function copyOpenDetailsState(oldEl, newEl) {
+  if (!oldEl) return;
+  const previous = new Map(Array.from(oldEl.querySelectorAll("details[data-fold]"), (d) => [d.dataset.fold, d]));
+  for (const detail of newEl.querySelectorAll("details[data-fold]")) {
+    const old = previous.get(detail.dataset.fold);
+    if (!old || (detail.matches(".failed") && !old.matches(".failed"))) continue;
+    // Preserve manual toggles within a phase, never carry a live open state into history.
+    if (detail.hasAttribute("data-live") !== old.hasAttribute("data-live")) continue;
+    if (detail.querySelector(".failed") && !old.querySelector(".failed")) continue;
+    detail.open = old.open;
+  }
+  if (oldEl.matches("details")) newEl.open = oldEl.open;
+  if (oldEl._processReader?.open) {
+    const reader = oldEl._processReader;
+    const previousBody = reader.querySelector(".reader-body");
+    const body = processReaderBody(newEl);
+    copyOpenDetailsState(previousBody, body);
+    const scrollTop = previousBody.scrollTop;
+    previousBody.replaceWith(body);
+    body.scrollTop = scrollTop;
+    newEl._processReader = reader;
+  }
+}
+
 function renderMessages(items, scrollMode = "none") {
   const container = $("chat-messages");
-  if (!items.length) {
+  const cid = state.activeConvId || "";
+  const renderItems = conversationRows(items || [], state.activeDetail?.meta?.status === "running");
+  if (!renderItems.length) {
+    container.dataset.convId = cid;
     container.innerHTML = `<div class="empty-state">暂无对话记录（可直接在下方发消息唤醒）</div>`;
     return;
   }
   const mode = scrollMode === true ? "bottom" : scrollMode || "none";
-  container.innerHTML = items.map(renderMessageItem).join("");
+  const canPatch =
+    container.dataset.convId === cid &&
+    container.children.length > 0 &&
+    !container.firstElementChild?.classList.contains("empty-state");
+
+  if (!canPatch) {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < renderItems.length; i += 1) {
+      const item = renderItems[i];
+      const key = computeMessageKey(item, i);
+      const sig = computeMessageSig(item);
+      const el = createMessageElement(item, key, sig);
+      if (el) frag.appendChild(el);
+    }
+    container.innerHTML = "";
+    container.appendChild(frag);
+    container.dataset.convId = cid;
+  } else {
+    const existingByKey = new Map();
+    for (const child of Array.from(container.children)) {
+      const k = child.dataset?.msgKey;
+      if (k) existingByKey.set(k, child);
+    }
+    let pos = 0;
+    for (let i = 0; i < renderItems.length; i += 1) {
+      const item = renderItems[i];
+      const key = computeMessageKey(item, i);
+      const sig = computeMessageSig(item);
+      const existing = existingByKey.get(key);
+      let node;
+      if (existing && existing._msgSig === sig) {
+        node = existing;
+      } else {
+        node = createMessageElement(item, key, sig);
+        if (node && existing) copyOpenDetailsState(existing, node);
+      }
+      if (!node) continue;
+      existingByKey.delete(key);
+      const curAtPos = container.children[pos];
+      if (curAtPos !== node) {
+        container.insertBefore(node, curAtPos || null);
+      }
+      pos += 1;
+    }
+    while (container.children.length > pos) {
+      container.lastElementChild.remove();
+    }
+  }
   if (mode === "none") return;
 
   const sc = $("chat-scroll");
@@ -2679,6 +2767,7 @@ async function applyShareToConversation(cid) {
   }
   if (state.activeConvId === cid) {
     state.subagentComposerUnlocked[cid] = true;
+    $("detail-view").classList.remove("reading");
     if (state.activeDetail) renderDetailHeader(state.activeDetail);
   }
   const input = $("msg-input");
@@ -2847,6 +2936,70 @@ function bindSheetTextarea(textareaId, formId) {
 // ---------------------------------------------------------------------------
 // Bootstrap & Event Listeners
 // ---------------------------------------------------------------------------
+
+function openReader(title, body) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "board-reader";
+  dialog.setAttribute("aria-label", title);
+  dialog.innerHTML = '<header class="sheet-header"><h3></h3><button type="button" class="link-btn">关闭</button></header>';
+  dialog.querySelector("h3").textContent = title;
+  dialog.querySelector("button").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => {
+    dialog.replaceChildren();
+    dialog.remove();
+  }, { once: true });
+  body.classList.add("reader-body");
+  dialog.append(body);
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+function processReaderBody(process) {
+  const body = process.querySelector(".activity-body").cloneNode(true);
+  body.classList.add("reader-body");
+  body.querySelectorAll(".work-run").forEach((run) => {
+    run.open = true;
+  });
+  return body;
+}
+
+function expandReader(button) {
+  if (button.dataset.reader === "table") {
+    const body = document.createElement("div");
+    body.className = "markdown-body";
+    const table = button.closest(".md-table-block").cloneNode(true);
+    table.querySelector("[data-reader]").remove();
+    body.append(table);
+    openReader("表格", body);
+    return;
+  }
+  const process = button.closest(".process-group");
+  if (!process || !process.querySelector(".activity-body")) return;
+  process._processReader = openReader("执行过程", processReaderBody(process));
+}
+
+async function readToolText(button) {
+  const cid = state.activeConvId;
+  if (!cid) return;
+  const query = new URLSearchParams({ ref: button.dataset.toolRef || "" });
+  const body = document.createElement("div");
+  body.className = "tool-block";
+  body.textContent = "正在读取原始记录…";
+  openReader("工具详情", body);
+  try {
+    const data = await api("/api/conversations/" + encodeURIComponent(cid) + "/tool-text?" + query.toString());
+    if (!body.isConnected) return;
+    const label = data.truncated ? "复制现有内容" : "复制全文";
+    body.innerHTML = '<div class="tool-block-title"><span></span><button type="button" class="copy-btn"></button></div><pre></pre>';
+    body.querySelector("span").textContent = data.truncated ? "原始记录已截断" : "完整内容";
+    const copy = body.querySelector("button");
+    copy.dataset.copyLabel = copy.textContent = label;
+    body.querySelector("pre").textContent = data.text;
+  } catch (err) {
+    body.textContent = "无法读取原始记录，" + err.message;
+  }
+}
 
 function bindEvents() {
   $("list-menu-btn")?.addEventListener("click", openListMenuModal);
@@ -3112,7 +3265,18 @@ function bindEvents() {
     location.hash = "";
   });
 
+  $("show-agents").addEventListener("click", () => {
+    $("detail-view").classList.remove("agents-folded");
+    if (state.activeDetail) renderDetailHeader(state.activeDetail);
+  });
+
   $("subagent-strip").addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-fold-agents]")) {
+      $("detail-view").classList.add("agents-folded");
+      state.subagentPanelOpen = false;
+      if (state.activeDetail) renderDetailHeader(state.activeDetail);
+      return;
+    }
     const toggleBtn = ev.target.closest("[data-toggle-sa-panel]");
     if (toggleBtn) {
       state.subagentPanelOpen = !state.subagentPanelOpen;
@@ -3279,6 +3443,10 @@ function bindEvents() {
 
   // Copy code, attachment removal, ask_question selection, image lightbox & modal close delegation
   document.addEventListener("click", async (ev) => {
+    const readerButton = ev.target.closest("[data-reader]");
+    if (readerButton) return expandReader(readerButton);
+    const fullText = ev.target.closest("[data-tool-ref]");
+    if (fullText) return readToolText(fullText);
     const askOptBtn = ev.target.closest(".ask-opt-btn[data-ask-card]");
     if (askOptBtn) {
       const cardKey = askOptBtn.dataset.askCard;
@@ -3316,6 +3484,7 @@ function bindEvents() {
         return;
       }
       if (action === "fill") {
+        $("detail-view").classList.remove("reading");
         if (state.activeConvId) {
           state.subagentComposerUnlocked[state.activeConvId] = true;
           if (state.activeDetail) renderDetailHeader(state.activeDetail);
@@ -3436,13 +3605,27 @@ function bindEvents() {
     }
   });
 
+  let previousTop = 0;
   $("chat-scroll").addEventListener("scroll", () => {
     const sc = $("chat-scroll");
-    const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-    $("scroll-bottom-btn").classList.toggle("hidden", nearBottom);
+    const remaining = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    const view = $("detail-view");
+    if (sc.scrollTop < previousTop && remaining > 220 && !$("composer-footer").contains(document.activeElement)) {
+      view.classList.add("reading");
+    } else if (sc.scrollTop > previousTop && remaining < 24 && view.classList.contains("reading")) {
+      view.classList.remove("reading");
+      sc.scrollTop = sc.scrollHeight;
+    }
+    previousTop = sc.scrollTop;
+    $("scroll-bottom-btn").classList.toggle("hidden", remaining < 120);
+  });
+  $("quick-reply").addEventListener("click", () => {
+    $("detail-view").classList.remove("reading");
+    $("msg-input").focus();
   });
 
   $("scroll-bottom-btn").addEventListener("click", () => {
+    $("detail-view").classList.remove("reading");
     const sc = $("chat-scroll");
     sc.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
   });
@@ -3509,6 +3692,11 @@ function bindEvents() {
   window.visualViewport?.addEventListener("resize", syncFocusedSheetTextarea);
 
   window.__agyHandleBack = () => {
+    const reader = Array.from(document.querySelectorAll("dialog.board-reader[open]")).pop();
+    if (reader) {
+      reader.close();
+      return true;
+    }
     for (const id of [
       "share-modal",
       "image-lightbox",

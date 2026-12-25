@@ -15,6 +15,8 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 ## Highlights
 
 - **Real-time Session Dashboard**: Fast read-only access to local `conversation_summaries.db`, paginated `transcript.jsonl`, and Artifacts, synced live via SSE.
+- **Task progress and history**. When an agent uses `update_steps`, the checklist shows completed, active, and pending tasks. Progress opens during the current turn and folds when it ends. Expand a tool to load or copy its recorded text. Incomplete records are labeled.
+- **Mobile reading**. View tables and progress full screen. Scroll up to minimize the composer, then tap Reply to resume. Tap the subagent count to expand the strip.
 - **Remote Messaging & File Sharing**: Send multi-line messages, upload images/files, or share directly from other Android apps into any desktop conversation.
 - **New Conversations & Context Handoff**: Monitor token usage & cache hit rate and trigger automated desktop-side context handoff to a fresh session.
 - **Android Background Alerts**: Native SSE watch service pushes Android notifications when a turn finishes, asks a question, or hits an error.
@@ -57,6 +59,7 @@ python3 -m unittest discover -s tests -v
 
 # Frontend syntax check
 node --check server/web/app.js
+node --test tests/board-process.test.mjs
 
 # Build Android APK (requires ANDROID_HOME + JDK 11+)
 bash android/build.sh

@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon-192.png" type="image/png" />
   <link rel="apple-touch-icon" href="/icon-512.png" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=1.2.0" />
 </head>
 <body>
   <!-- Main App Shell -->
@@ -79,6 +79,7 @@
           <div id="detail-subtitle" class="detail-subtitle"></div>
         </div>
         <div class="topbar-actions">
+          <button type="button" id="show-agents" class="link-btn hidden" aria-controls="subagent-strip"></button>
           <button id="artifacts-btn" class="btn-ghost btn-sm hidden">
             产物 <span id="artifacts-badge" class="mini-badge">0</span>
           </button>
@@ -103,7 +104,7 @@
         <div id="chat-messages" class="chat-messages"></div>
         <div id="running-banner" class="running-banner hidden">
           <span class="dot pulse"></span>
-          <span id="running-banner-text">桌面端 Agent 正在处理中，实时同步…</span>
+          <span id="running-banner-text"></span>
         </div>
       </main>
 
@@ -116,6 +117,7 @@
         </div>
         <div id="composer-inner" class="composer-inner">
           <div class="composer-bar">
+            <button type="button" id="quick-reply" class="btn-ghost">回复消息</button>
             <button type="button" id="ctx-pill" class="ctx-pill hidden" aria-label="上下文用量与缓存命中率">
               <span class="ctx-pill-row">
                 <span id="ctx-usage-text" class="ctx-usage"></span>
@@ -381,6 +383,6 @@
   <!-- TOAST -->
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=1.2.0"></script>
 </body>
 </html>
