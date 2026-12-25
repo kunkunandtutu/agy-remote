@@ -18,7 +18,7 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 - **Task progress and history**. When an agent uses `update_steps`, the checklist shows completed, active, and pending tasks. Progress opens during the current turn and folds when it ends. Expand a tool to load or copy its recorded text. Incomplete records are labeled.
 - **Mobile reading**. View tables and progress full screen. Scroll up to minimize the composer, then tap Reply to resume. Tap the subagent count to expand the strip.
 - **Remote Messaging & File Sharing**: Send multi-line messages, upload images/files, or share directly from other Android apps into any desktop conversation.
-- **New Conversations & Context Handoff**: Monitor token usage & cache hit rate and trigger automated desktop-side context handoff to a fresh session.
+- **New Conversations, Token Usage Sheet & Context Handoff**: Monitor active context window & cache hit rate, inspect aggregated main/subagent and per-model token usage, and trigger automated desktop-side context handoff to a fresh session.
 - **Android Background Alerts**: Native SSE watch service pushes Android notifications when a turn finishes, asks a question, or hits an error.
 - **Remote Emergency Stop (Optional Hook)**: Stop running conversations and subagents from your phone via official lifecycle hooks.
 - **On-Demand Quota Check (Optional CLI)**: Manually check 5-hour & weekly quota remaining and reset times via official read-only `agy usage --json` (no OAuth credential access, no auto-polling).

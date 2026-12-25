@@ -2,6 +2,28 @@
 
 All notable changes to **AGY Remote** are documented in this file.
 
+## [v1.3.0] - 2026-12-25
+
+### 中文更新日志
+
+- 新增整会话与子代理 Token 用量聚合接口（`GET /api/conversations/<cid>/usage`）及 4 层用量面板：集中展示当前上下文窗口与缓存命中率、主会话与子代理累计消耗占比、分模型 Token 明细，以及可折叠并点击跳转的子代理用量列表。
+- 默认过滤 CLI 轨迹会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）与 `default-cli-project` 项目，覆盖会话列表、项目分组、全部标为已读及后台通知监听，避免命令行后台任务干扰桌面会话看板。
+- 含错误的执行过程组与失败工具步骤默认保持折叠（保留错误计数角标与手动展开状态），避免进入或刷新会话时历史错误自动展开影响阅读。
+- 将 `ListConversations` 超时放宽至 30 秒，并优化会话注解本地缓存局部回写，减少详情页重复触发全量刷新。
+
+### English highlights
+
+- Added whole-conversation and subagent token usage aggregation (`GET /api/conversations/<cid>/usage`) with a 4-section usage sheet covering the active context window & cache hit rate, main-vs-subagent token split, per-model breakdowns, and a jump-to-session subagent usage list.
+- Filtered out CLI trajectory sessions (`CORTEX_TRAJECTORY_SOURCE_CLI`) and `default-cli-project` across conversation lists, project filters, mark-all-read, and background notification watchers.
+- Kept failed tool steps and error-containing progress blocks collapsed by default (preserving error count badges and manual expand state) instead of auto-expanding on load or refresh.
+- Increased `ListConversations` timeout to 30s and refined in-place annotation cache patching to avoid redundant full refreshes.
+
+### 升级说明 / Upgrade notes
+
+更新电脑端代码后，重新运行 `bash scripts/install.sh`（Windows 使用 `scripts\install.ps1`），然后重启 Antigravity。已有 Android 客户端可继续连接升级后的服务端（APK 同步打包为 `v1.3.0` / `versionCode=4`）。
+
+Update the desktop checkout, rerun the installer, and restart Antigravity. Existing Android clients can keep using the updated sidecar (`v1.3.0` / `versionCode=4` APK is also built for GitHub Releases).
+
 ## [v1.2.0] - 2026-12-25
 
 ### 中文更新日志

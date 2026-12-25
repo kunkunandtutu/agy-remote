@@ -113,8 +113,10 @@ test("tool calls and results pair by pair_id and order by step_index", () => {
 
   const html = renderActivity(activity, renderOpts);
   assert.match(html, /data-fold="step-0"[^>]*>\s*<summary><span class="step-status">错误/);
-  assert.match(html, /class="tool-step failed" data-fold="step-0" open/);
-  assert.match(html, /class="work-run" data-fold="run-0" open/);
+  assert.match(html, /class="tool-step failed" data-fold="step-0">/);
+  assert.doesNotMatch(html, /class="tool-step failed"[^>]*\bopen\b/);
+  assert.match(html, /class="work-run" data-fold="run-0"><summary>[^<]*<span class="tool-err-badge">1 个错误<\/span>/);
+  assert.doesNotMatch(html, /class="work-run"[^>]*\bopen\b/);
   assert.match(html, /<span class="tool-err-badge">1 个错误<\/span>/);
 });
 

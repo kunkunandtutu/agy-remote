@@ -184,7 +184,7 @@ export function renderActivity(row, { escapeHtml: esc, renderMarkdown, renderCop
     const status = failed ? '错误' : pending ? '执行中' : result ? '完成' : '调用';
     const name = call?.name || '执行记录';
     const hint = (call?.args || '').split('\n', 1)[0].slice(0, 85);
-    return `<details class="tool-step${failed ? ' failed' : ''}" data-fold="step-${id}" ${failed ? 'open' : ''}>
+    return `<details class="tool-step${failed ? ' failed' : ''}" data-fold="step-${id}">
       <summary><span class="step-status">${status}</span><strong>${esc(name)}</strong><span class="step-hint">${esc(hint)}</span></summary>
       ${field('参数', call?.args, call?.args_ref)}${field('错误', result?.error, result?.error_ref)}${field('输出', result?.content, result?.content_ref)}
     </details>`;
@@ -211,7 +211,7 @@ export function renderActivity(row, { escapeHtml: esc, renderMarkdown, renderCop
       }
       const count = i - first - tools;
       const label = [tools && `${tools} 条执行记录`, count && `${count} 段思考`].filter(Boolean).join(' · ');
-      blocks.push(`<details class="work-run" data-fold="run-${first}" ${errorSteps ? 'open' : ''}><summary>${label}${errorSteps ? `<span class="tool-err-badge">${errorSteps} 个错误</span>` : ''}</summary>${steps.join('')}</details>`);
+      blocks.push(`<details class="work-run" data-fold="run-${first}"><summary>${label}${errorSteps ? `<span class="tool-err-badge">${errorSteps} 个错误</span>` : ''}</summary>${steps.join('')}</details>`);
     }
   }
   return `<div class="activity-head"><button type="button" class="link-btn" data-reader="process">全屏</button></div>

@@ -35,7 +35,7 @@ from typing import Any
 # Paths & Runtime Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 HOME_DIR = Path.home()
@@ -690,7 +690,10 @@ def _mark_all_read() -> None:
         try:
             con = open_ro_db()
             r = con.execute(
-                "SELECT MAX(last_modified_time) FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_IDLE' AND not_fully_idle = 0"
+                "SELECT MAX(last_modified_time) FROM conversation_summaries "
+                "WHERE status = 'CASCADE_RUN_STATUS_IDLE' AND not_fully_idle = 0 "
+                "AND COALESCE(project_id, '') != ? AND COALESCE(source, '') != ?",
+                (CLI_PROJECT_ID, CLI_TRAJECTORY_SOURCE),
             ).fetchone()
             con.close()
             if r and r[0]:
@@ -1027,7 +1030,7 @@ def _refresh_ls_annotations_worker(include_archived: bool) -> None:
             }
             if page_token:
                 req_body["pageToken"] = page_token
-            data, err = call_conversation_service("ListConversations", req_body, timeout=4.0)
+            data, err = call_conversation_service("ListConversations", req_body, timeout=30.0)
             if err or not data:
                 break
             for c in data.get("conversations", []):
@@ -1066,17 +1069,27 @@ def trigger_ls_annotations_refresh(include_archived: bool = False, force: bool =
     th.start()
 
 
-def _patch_ls_annotations_cache(cid: str, annotations: dict[str, Any]) -> None:
+def _patch_ls_annotations_cache(
+    cid: str,
+    annotations: dict[str, Any],
+    *,
+    replace: bool = False,
+    trigger_refresh: bool = True,
+) -> None:
     with _CONV_CACHE_LOCK:
         for slot in _CONV_LIST_CACHE.values():
             entry = slot["by_id"].get(cid)
             if isinstance(entry, dict):
-                ann = entry.setdefault("annotations", {})
-                if isinstance(ann, dict):
-                    ann.update(annotations)
+                if replace:
+                    entry["annotations"] = dict(annotations)
+                else:
+                    ann = entry.setdefault("annotations", {})
+                    if isinstance(ann, dict):
+                        ann.update(annotations)
             else:
                 slot["by_id"][cid] = {"id": cid, "annotations": dict(annotations)}
-    trigger_ls_annotations_refresh(False, force=True)
+    if trigger_refresh:
+        trigger_ls_annotations_refresh(False, force=True)
 
 
 def fetch_ls_annotations_map(include_archived: bool = False) -> dict[str, dict[str, Any]]:
@@ -1371,6 +1384,10 @@ def refresh_quota_manual() -> tuple[int, dict[str, Any]]:
 # Read-only Local Data Layer (SQLite + Projects + transcript.jsonl + Artifacts)
 # ---------------------------------------------------------------------------
 
+CLI_PROJECT_ID = "default-cli-project"
+CLI_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CLI"
+
+
 def open_ro_db() -> sqlite3.Connection:
     return sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True, timeout=2.5)
 
@@ -1387,7 +1404,7 @@ def load_projects_map() -> dict[str, dict[str, Any]]:
                 "id": pid,
                 "name": d.get("name") or pid,
                 "is_sidecar": bool(d.get("sidecar")),
-                "is_cli": pid == "default-cli-project",
+                "is_cli": pid == CLI_PROJECT_ID,
                 "is_outside": pid == "outside-of-project",
             }
         except Exception:
@@ -1439,9 +1456,12 @@ def list_projects_and_conversations(
                            not_fully_idle, killed, last_user_input_time
                     FROM conversation_summaries
                     WHERE last_modified_time NOT LIKE '0001-%'
+                      AND COALESCE(project_id, '') != ?
+                      AND COALESCE(source, '') != ?
                     ORDER BY last_modified_time DESC
                     LIMIT 600
-                    """
+                    """,
+                    (CLI_PROJECT_ID, CLI_TRAJECTORY_SOURCE),
                 ).fetchall()
                 con.close()
                 break
@@ -1608,11 +1628,13 @@ def list_projects_and_conversations(
     project_list = [
         p
         for p in proj_stats.values()
-        if not p.get("is_sidecar") and (p["total"] > 0 or not p.get("is_outside"))
+        if not p.get("is_sidecar")
+        and not p.get("is_cli")
+        and (p["total"] > 0 or not p.get("is_outside"))
     ]
     project_list.sort(
         key=lambda p: (
-            0 if p.get("is_cli") or p.get("is_outside") else 1,
+            0 if p.get("is_outside") else 1,
             p["running"],
             p["last_modified"],
         ),
@@ -2533,6 +2555,8 @@ def get_conversation_detail(
         or (ls_data if isinstance(ls_data, dict) and ls_data.get("id") else {})
     )
     ann = ls_conv.get("annotations") or {}
+    if ls_conv:
+        _patch_ls_annotations_cache(cid, ann, replace=True, trigger_refresh=False)
     ls_state_obj = ls_conv.get("state") or {}
     ls_meta_obj = ls_conv.get("metadata") or {}
 
@@ -2635,6 +2659,285 @@ def get_conversation_detail(
         "transcript": tmeta,
         "context_stats": context_stats,
         "active_handoff": get_active_handoff_for_source(cid),
+    }
+
+
+def _scan_transcript_usage(cid: str) -> dict[str, Any]:
+    """Lightweight read-only scan of PLANNER_RESPONSE token usage in transcript.jsonl."""
+    tpath = _transcript_path(cid)
+    by_model: dict[str, dict[str, int]] = {}
+    models: list[str] = []
+    tot_turns = 0
+    tot_in = 0
+    tot_cr = 0
+    tot_out = 0
+    last_context_tokens = 0
+    if tpath.is_file():
+        try:
+            with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "PLANNER_RESPONSE" not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    inp = int(obj.get("input_tokens") or 0)
+                    cr = int(obj.get("cache_read_tokens") or 0)
+                    out_tok = int(obj.get("output_tokens") or 0)
+                    if inp + cr + out_tok <= 0:
+                        continue
+                    model = str(obj.get("model") or "").strip() or "unknown"
+                    if model not in by_model:
+                        by_model[model] = {
+                            "turns": 0,
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 0,
+                        }
+                        models.append(model)
+                    entry = by_model[model]
+                    entry["turns"] += 1
+                    entry["input_tokens"] += inp
+                    entry["cache_read_tokens"] += cr
+                    entry["output_tokens"] += out_tok
+                    tot_turns += 1
+                    tot_in += inp
+                    tot_cr += cr
+                    tot_out += out_tok
+                    last_context_tokens = inp + cr
+        except OSError:
+            pass
+    return {
+        "turns": tot_turns,
+        "input_tokens": tot_in,
+        "cache_read_tokens": tot_cr,
+        "output_tokens": tot_out,
+        "models": models,
+        "by_model": by_model,
+        "last_context_tokens": last_context_tokens,
+    }
+
+
+def _build_usage_bucket(
+    inp: int, cr: int, out_tok: int, turns: int, session_count: int
+) -> dict[str, Any]:
+    prompt = inp + cr
+    return {
+        "input_tokens": inp,
+        "cache_read_tokens": cr,
+        "output_tokens": out_tok,
+        "total_tokens": inp + cr + out_tok,
+        "cache_hit_rate": round(cr / prompt, 4) if prompt > 0 else None,
+        "turns": turns,
+        "session_count": session_count,
+    }
+
+
+def get_conversation_usage_summary(cid: str) -> dict[str, Any] | None:
+    """Aggregate per-model and per-subagent token usage for a conversation tree."""
+    root_row: tuple[Any, ...] | None = None
+    sub_rows: list[tuple[Any, ...]] = []
+    if DB_PATH.exists():
+        con = open_ro_db()
+        try:
+            cur = con.cursor()
+            root_row = cur.execute(
+                """
+                SELECT conversation_id, title, agent_name, status, killed,
+                       parent_conversation_id, nesting_depth, last_modified_time,
+                       not_fully_idle
+                FROM conversation_summaries
+                WHERE conversation_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+            if root_row is not None:
+                visited: set[str] = {cid}
+                frontier: list[str] = [cid]
+                while frontier and len(sub_rows) < 200:
+                    placeholders = ",".join("?" for _ in frontier)
+                    children = cur.execute(
+                        f"""
+                        SELECT conversation_id, title, agent_name, status, killed,
+                               parent_conversation_id, nesting_depth, last_modified_time,
+                               not_fully_idle
+                        FROM conversation_summaries
+                        WHERE parent_conversation_id IN ({placeholders})
+                        ORDER BY last_modified_time DESC
+                        """,
+                        tuple(frontier),
+                    ).fetchall()
+                    next_frontier: list[str] = []
+                    for cr in children:
+                        child_id = str(cr[0] or "").strip()
+                        if not child_id or child_id in visited:
+                            continue
+                        visited.add(child_id)
+                        sub_rows.append(cr)
+                        next_frontier.append(child_id)
+                        if len(sub_rows) >= 200:
+                            break
+                    frontier = next_frontier
+        finally:
+            con.close()
+
+    if root_row is None and not _transcript_path(cid).is_file():
+        return None
+
+    parent_cid = str(root_row[5] or "").strip() if root_row is not None else ""
+    main_scan = _scan_transcript_usage(cid)
+
+    model_groups: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _accum_model_group(role: str, model: str, stats: dict[str, int]) -> None:
+        key = (role, model)
+        grp = model_groups.get(key)
+        if grp is None:
+            grp = {
+                "role": role,
+                "model": model,
+                "session_count": 0,
+                "turns": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+            }
+            model_groups[key] = grp
+        grp["session_count"] += 1
+        grp["turns"] += stats["turns"]
+        grp["input_tokens"] += stats["input_tokens"]
+        grp["cache_read_tokens"] += stats["cache_read_tokens"]
+        grp["output_tokens"] += stats["output_tokens"]
+
+    for model_name, mstats in main_scan["by_model"].items():
+        _accum_model_group("main", model_name, mstats)
+
+    sub_in = 0
+    sub_cr = 0
+    sub_out = 0
+    sub_turns = 0
+    subagents_out: list[dict[str, Any]] = []
+
+    for sr in sub_rows:
+        sa_id = str(sr[0] or "").strip()
+        sa_agent_name = str(sr[2] or "").strip()
+        sa_title = str(sr[1] or "").strip() or sa_agent_name or f"子代理 {sa_id[:8]}"
+        is_killed = bool(sr[4] or 0)
+        if is_killed:
+            sa_status = "killed"
+        else:
+            sa_status, _ = _normalize_status(
+                str(sr[3] or ""),
+                not_fully_idle=sr[8] or 0,
+                killed=0,
+            )
+        sa_scan = _scan_transcript_usage(sa_id)
+        for model_name, mstats in sa_scan["by_model"].items():
+            _accum_model_group("subagent", model_name, mstats)
+
+        sa_in = sa_scan["input_tokens"]
+        sa_cr = sa_scan["cache_read_tokens"]
+        sa_out = sa_scan["output_tokens"]
+        sa_turns = sa_scan["turns"]
+        sa_tot = sa_in + sa_cr + sa_out
+        sa_prompt = sa_in + sa_cr
+        sub_in += sa_in
+        sub_cr += sa_cr
+        sub_out += sa_out
+        sub_turns += sa_turns
+
+        subagents_out.append(
+            {
+                "id": sa_id,
+                "title": sa_title,
+                "agent_name": sa_agent_name,
+                "status": sa_status,
+                "killed": is_killed,
+                "nesting_depth": int(sr[6] or 0),
+                "models": sa_scan["models"],
+                "turns": sa_turns,
+                "input_tokens": sa_in,
+                "cache_read_tokens": sa_cr,
+                "output_tokens": sa_out,
+                "total_tokens": sa_tot,
+                "cache_hit_rate": round(sa_cr / sa_prompt, 4) if sa_prompt > 0 else None,
+                "last_context_tokens": sa_scan["last_context_tokens"],
+            }
+        )
+
+    subagents_out.sort(
+        key=lambda x: (
+            0 if x["status"] == "running" else 1,
+            -x["total_tokens"],
+            -x["turns"],
+        )
+    )
+
+    by_model_out: list[dict[str, Any]] = []
+    for grp in model_groups.values():
+        inp = grp["input_tokens"]
+        cr = grp["cache_read_tokens"]
+        out_tok = grp["output_tokens"]
+        prompt = inp + cr
+        by_model_out.append(
+            {
+                "role": grp["role"],
+                "model": grp["model"],
+                "session_count": grp["session_count"],
+                "turns": grp["turns"],
+                "input_tokens": inp,
+                "cache_read_tokens": cr,
+                "output_tokens": out_tok,
+                "total_tokens": inp + cr + out_tok,
+                "cache_hit_rate": round(cr / prompt, 4) if prompt > 0 else None,
+            }
+        )
+    by_model_out.sort(
+        key=lambda x: (
+            0 if x["role"] == "main" else 1,
+            -x["total_tokens"],
+            -x["turns"],
+            x["model"],
+        )
+    )
+
+    main_bucket = _build_usage_bucket(
+        main_scan["input_tokens"],
+        main_scan["cache_read_tokens"],
+        main_scan["output_tokens"],
+        main_scan["turns"],
+        1,
+    )
+    sub_bucket = _build_usage_bucket(
+        sub_in,
+        sub_cr,
+        sub_out,
+        sub_turns,
+        len(subagents_out),
+    )
+    tot_bucket = _build_usage_bucket(
+        main_scan["input_tokens"] + sub_in,
+        main_scan["cache_read_tokens"] + sub_cr,
+        main_scan["output_tokens"] + sub_out,
+        main_scan["turns"] + sub_turns,
+        1 + len(subagents_out),
+    )
+    tot_bucket["subagent_count"] = len(subagents_out)
+
+    return {
+        "conversation_id": cid,
+        "is_subagent": bool(parent_cid),
+        "parent_conversation_id": parent_cid,
+        "totals": tot_bucket,
+        "roles": {
+            "main": main_bucket,
+            "subagents": sub_bucket,
+        },
+        "by_model": by_model_out,
+        "subagents": subagents_out,
     }
 
 
@@ -3361,6 +3664,27 @@ def _get_watch_summary_and_events(
     }
 
 
+def _fetch_watcher_summary_rows(limit: int = 120) -> list[tuple[Any, ...]]:
+    con = open_ro_db()
+    try:
+        cur = con.cursor()
+        return cur.execute(
+            """
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   status, project_id, parent_conversation_id, not_fully_idle, killed
+            FROM conversation_summaries
+            WHERE last_modified_time NOT LIKE '0001-%'
+              AND COALESCE(project_id, '') != ?
+              AND COALESCE(source, '') != ?
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            (CLI_PROJECT_ID, CLI_TRAJECTORY_SOURCE, limit),
+        ).fetchall()
+    finally:
+        con.close()
+
+
 def _notification_watcher_loop() -> None:
     """Zero-idle-cost state observer for Channel A notifications (stat-gated, tail-only)."""
     wal_path = Path(str(DB_PATH) + "-wal")
@@ -3399,19 +3723,7 @@ def _notification_watcher_loop() -> None:
 
         t0 = time.perf_counter()
         try:
-            con = open_ro_db()
-            cur = con.cursor()
-            rows = cur.execute(
-                """
-                SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, parent_conversation_id, not_fully_idle, killed
-                FROM conversation_summaries
-                WHERE last_modified_time NOT LIKE '0001-%'
-                ORDER BY last_modified_time DESC
-                LIMIT 120
-                """
-            ).fetchall()
-            con.close()
+            rows = _fetch_watcher_summary_rows(limit=120)
         except Exception as exc:
             log(f"notification watcher db read error: {exc}")
             continue
@@ -4220,6 +4532,19 @@ class BoardHandler(BaseHTTPRequestHandler):
             else:
                 text = fpath.read_text(encoding="utf-8", errors="replace")
             self._send_json(200, {"name": fname, "content": text})
+            return
+
+        m_usage = re.match(r"^/api/conversations/([^/]+)/usage$", path)
+        if m_usage:
+            cid = m_usage.group(1)
+            if not UUID_RE.match(cid):
+                self._send_json(400, {"error": "无效的会话 ID"})
+                return
+            summary = get_conversation_usage_summary(cid)
+            if summary is None:
+                self._send_json(404, {"error": "会话不存在"})
+                return
+            self._send_json(200, summary)
             return
 
         m_conv = re.match(r"^/api/conversations/([^/]+)$", path)

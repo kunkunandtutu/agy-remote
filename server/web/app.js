@@ -1,5 +1,5 @@
 // AGY Remote PWA Frontend — zero external dependencies, XSS-safe Markdown
-import { conversationRows, renderActivity, renderNotice } from "./process.js?v=1.2.0";
+import { conversationRows, renderActivity, renderNotice } from "./process.js?v=1.3.0";
 
 const state = {
   authenticated: false,
@@ -21,6 +21,11 @@ const state = {
   includeArchived: false,
   activeConvId: "",
   activeDetail: null,
+  usageData: null,
+  usageCid: null,
+  usageLoading: false,
+  usageError: null,
+  usageSubagentsExpanded: false,
   detailReqSeq: 0,
   detailLoading: false,
   pendingOpenScrollMode: null,
@@ -817,12 +822,33 @@ function patchLocalConversation(cid, patch) {
   }
 }
 
+function patchLocalFromMeta(cid, meta) {
+  if (!meta) return;
+  patchLocalConversation(cid, {
+    status: meta.status,
+    status_detail: meta.status_detail,
+    waiting_input: Boolean(meta.waiting_input),
+    pending_question_preview: meta.pending_question_preview || "",
+    has_recent_error: Boolean(meta.has_recent_error),
+    watched: Boolean(meta.watched),
+    unread: Boolean(meta.unread),
+    step_count: meta.step_count,
+    last_modified_time: meta.last_modified_time,
+    last_reply_time: meta.last_reply_time,
+  });
+}
+
 function openList() {
   stopHandoffPoll();
   state.detailReqSeq += 1;
   state.detailLoading = false;
   state.activeConvId = "";
   state.activeDetail = null;
+  state.usageData = null;
+  state.usageCid = null;
+  state.usageLoading = false;
+  state.usageError = null;
+  state.usageSubagentsExpanded = false;
   syncNativeActiveConversation("");
   $("detail-view").classList.add("hidden");
   $("list-view").classList.remove("hidden");
@@ -1084,6 +1110,13 @@ async function openDetail(cid) {
   state.pendingOpenScrollMode = null;
   state.detailLoading = true;
   state.activeConvId = cid;
+  if (state.usageCid !== cid) {
+    state.usageData = null;
+    state.usageCid = null;
+    state.usageLoading = false;
+    state.usageError = null;
+    state.usageSubagentsExpanded = false;
+  }
   state.autoStickBottom = openScrollMode === "bottom";
   state.subagentPanelOpen = false;
   syncNativeActiveConversation(cid);
@@ -1105,20 +1138,7 @@ async function openDetail(cid) {
     const detail = await api(`/api/conversations/${encodeURIComponent(cid)}?limit=50&mark_read=1`);
     if (state.activeConvId !== cid || reqSeq !== state.detailReqSeq) return;
     state.activeDetail = detail;
-    if (detail.meta) {
-      patchLocalConversation(cid, {
-        status: detail.meta.status,
-        status_detail: detail.meta.status_detail,
-        waiting_input: Boolean(detail.meta.waiting_input),
-        pending_question_preview: detail.meta.pending_question_preview || "",
-        has_recent_error: Boolean(detail.meta.has_recent_error),
-        watched: Boolean(detail.meta.watched),
-        unread: Boolean(detail.meta.unread),
-        step_count: detail.meta.step_count,
-        last_modified_time: detail.meta.last_modified_time,
-        last_reply_time: detail.meta.last_reply_time,
-      });
-    }
+    patchLocalFromMeta(cid, detail.meta);
     renderDetailHeader(detail);
     renderContextStats(detail);
     renderHandoffBanner(detail.active_handoff);
@@ -1146,25 +1166,13 @@ async function refreshActiveConversation() {
   try {
     const curCount = state.activeDetail?.items?.length || 50;
     const markParam = nearBottom ? "&mark_read=1" : "";
+
     const detail = await api(
       `/api/conversations/${encodeURIComponent(cid)}?limit=${Math.max(50, curCount)}${markParam}`
     );
     if (state.activeConvId !== cid || reqSeq !== state.detailReqSeq) return;
     state.activeDetail = detail;
-    if (detail.meta) {
-      patchLocalConversation(cid, {
-        status: detail.meta.status,
-        status_detail: detail.meta.status_detail,
-        waiting_input: Boolean(detail.meta.waiting_input),
-        pending_question_preview: detail.meta.pending_question_preview || "",
-        has_recent_error: Boolean(detail.meta.has_recent_error),
-        watched: Boolean(detail.meta.watched),
-        unread: Boolean(detail.meta.unread),
-        step_count: detail.meta.step_count,
-        last_modified_time: detail.meta.last_modified_time,
-        last_reply_time: detail.meta.last_reply_time,
-      });
-    }
+    patchLocalFromMeta(cid, detail.meta);
     renderDetailHeader(detail);
     renderContextStats(detail);
     if (detail.active_handoff) {
@@ -1365,61 +1373,254 @@ function renderContextModalBody(cs) {
   const remaining = lim > 0 && !cs.just_compacted ? Math.max(0, lim - ctx) : null;
 
   const headline = cs.just_compacted
-    ? `刚刚完成压缩（压缩前 ${formatTokens(cs.last_pre_compact_tokens)}）`
+    ? `刚刚完成压缩（前 ${formatTokens(cs.last_pre_compact_tokens)}）`
     : lim > 0
-    ? `${formatTokens(ctx)} / ${formatTokens(lim)}（${pct.toFixed(1)}%）`
+    ? `${formatTokens(ctx)} / ${formatTokens(lim)} (${pct.toFixed(1)}%)`
     : `${formatTokens(ctx)} tokens`;
 
+  const windowSubline = cs.just_compacted
+    ? `等待下轮重算 · 已压缩 ${cs.checkpoint_count || 0} 次 · 主控 ${cs.planner_turns || 0} 轮`
+    : remaining !== null
+    ? `剩余 ${formatTokens(remaining)} · 已压缩 ${cs.checkpoint_count || 0} 次 · 主控 ${cs.planner_turns || 0} 轮`
+    : `未设上限 · 已压缩 ${cs.checkpoint_count || 0} 次 · 主控 ${cs.planner_turns || 0} 轮`;
+
+  const usage =
+    state.usageCid === state.activeConvId && state.usageData ? state.usageData : null;
+
+  let usageSubhead = "";
+  let usageSummaryHtml = "";
+  if (usage) {
+    const t = usage.totals || {};
+    const saCnt = Number(t.subagent_count || 0);
+    const totTurns = Number(t.turns || 0);
+    usageSubhead =
+      saCnt > 0
+        ? `${usage.is_subagent ? "当前" : "主控"} + ${saCnt} 子代理 · 共 ${totTurns} 轮`
+        : `${usage.is_subagent ? "当前会话" : "仅主控"} · ${totTurns} 轮`;
+
+    let roleSplitHtml = `<div class="ctx-split-empty">尚无子代理调用</div>`;
+    if (saCnt > 0) {
+      const mainRole = usage.roles?.main || {};
+      const subRole = usage.roles?.subagents || {};
+      const mainTot = Number(mainRole.total_tokens || 0);
+      const subTot = Number(subRole.total_tokens || 0);
+      const bothTot = mainTot + subTot;
+      const mainPct = bothTot > 0 ? Math.round((mainTot / bothTot) * 100) : 0;
+      const subPct = bothTot > 0 ? 100 - mainPct : 0;
+      roleSplitHtml = `
+        <div class="ctx-split-wrap">
+          <div class="ctx-split-bar" aria-label="主控与子代理占比">
+            <span class="ctx-split-main" style="width:${mainPct}%"></span>
+            <span class="ctx-split-sub" style="width:${subPct}%"></span>
+          </div>
+          <div class="ctx-split-legend">
+            <span class="ctx-legend-item"><i class="ctx-dot-main"></i>主控 ${mainPct}% (${mainRole.turns || 0}轮)</span>
+            <span class="ctx-legend-item"><i class="ctx-dot-sub"></i>子代理 ${subPct}% (${subRole.turns || 0}轮)</span>
+          </div>
+        </div>
+      `;
+    }
+
+    usageSummaryHtml = `
+      <div class="ctx-card">
+        ${
+          state.usageError
+            ? `<div class="ctx-inline-error"><span>刷新失败：${escapeHtml(state.usageError)}</span><button type="button" id="ctx-usage-retry-btn" class="ctx-inline-retry">重试</button></div>`
+            : ""
+        }
+        <div class="ctx-total-row">
+          <div class="ctx-total-main">
+            <span class="ctx-big-num">${escapeHtml(formatTokens(t.total_tokens))}</span>
+            <span class="ctx-unit">tokens</span>
+          </div>
+          <span class="ctx-rate-badge">总命中 ${escapeHtml(formatPercent(t.cache_hit_rate, 1))}</span>
+        </div>
+        <div class="ctx-mini-grid">
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">新增输入</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(t.input_tokens))}</span>
+          </div>
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">缓存命中</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(t.cache_read_tokens))}</span>
+          </div>
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">总输出</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(t.output_tokens))}</span>
+          </div>
+        </div>
+        ${roleSplitHtml}
+      </div>
+    `;
+  } else if (state.usageLoading) {
+    usageSubhead = "统计中…";
+    usageSummaryHtml = `<div class="ctx-card ctx-state-card"><span class="ctx-note">正在汇总整会话与子代理 Token 用量…</span></div>`;
+  } else if (state.usageError) {
+    usageSummaryHtml = `
+      <div class="ctx-card ctx-state-card ctx-error-card">
+        <span class="ctx-note">用量加载失败：${escapeHtml(state.usageError)}</span>
+        <button type="button" id="ctx-usage-retry-btn" class="btn-outline btn-sm">重试</button>
+      </div>
+    `;
+  } else {
+    usageSummaryHtml = `<div class="ctx-card ctx-state-card"><span class="ctx-note">点击刷新获取整会话累计用量</span></div>`;
+  }
+
+  let layer3Html = "";
+  if (usage) {
+    const byModel = usage.by_model || [];
+    const byModelHtml = byModel.length
+      ? byModel
+          .map((row) => {
+            const isMain = row.role === "main";
+            const roleLabel = isMain
+              ? "主控"
+              : row.session_count > 1
+              ? `子代理×${row.session_count}`
+              : "子代理";
+            return `
+              <div class="ctx-model-card">
+                <div class="ctx-model-top">
+                  <div class="ctx-model-id">
+                    <span class="ctx-role-badge ${isMain ? "main" : "subagent"}">${escapeHtml(roleLabel)}</span>
+                    <span class="ctx-model-name">${escapeHtml(row.model || "unknown")}</span>
+                  </div>
+                  <span class="ctx-model-tot">${escapeHtml(formatTokens(row.total_tokens))} · ${row.turns || 0}轮</span>
+                </div>
+                <div class="ctx-model-metrics">
+                  <span>新增 ${escapeHtml(formatTokens(row.input_tokens))}</span>
+                  <span>缓存 ${escapeHtml(formatTokens(row.cache_read_tokens))} (${escapeHtml(formatPercent(row.cache_hit_rate, 0))})</span>
+                  <span>输出 ${escapeHtml(formatTokens(row.output_tokens))}</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="ctx-card ctx-state-card"><span class="ctx-note">暂无模型调用记录</span></div>`;
+
+    const subagents = usage.subagents || [];
+    let subagentsSectionHtml = "";
+    if (subagents.length > 0) {
+      const subagentsListHtml = state.usageSubagentsExpanded
+        ? `<div class="ctx-sa-list">${subagents
+            .map((sa) => {
+              const dotCls =
+                sa.status === "running"
+                  ? "running"
+                  : sa.status === "cancelling"
+                  ? "cancelling"
+                  : sa.killed || sa.status === "killed"
+                  ? "killed"
+                  : "";
+              const modelsText =
+                sa.models && sa.models.length ? sa.models.join(", ") : "暂无模型记录";
+              const saLabel = sa.title || sa.agent_name || (sa.id || "").slice(0, 8);
+              const agentTag =
+                sa.agent_name && sa.agent_name !== saLabel
+                  ? `<span class="ctx-sa-agent">${escapeHtml(sa.agent_name)}</span>`
+                  : "";
+              const killedTag =
+                sa.killed || sa.status === "killed"
+                  ? `<span class="ctx-sa-killed">已终止</span>`
+                  : "";
+              return `
+                <button type="button" class="ctx-sa-item" data-jump-cid="${escapeHtml(sa.id)}">
+                  <div class="ctx-sa-top">
+                    <div class="ctx-sa-title-wrap">
+                      <span class="dot ${dotCls}"></span>
+                      <span class="ctx-sa-title">${escapeHtml(saLabel)}</span>
+                      ${agentTag}
+                      ${killedTag}
+                    </div>
+                    <span class="ctx-sa-tot">${escapeHtml(formatTokens(sa.total_tokens))} · ${sa.turns || 0}轮</span>
+                  </div>
+                  <div class="ctx-sa-model">${escapeHtml(modelsText)}</div>
+                  <div class="ctx-model-metrics">
+                    <span>新增 ${escapeHtml(formatTokens(sa.input_tokens))}</span>
+                    <span>缓存 ${escapeHtml(formatTokens(sa.cache_read_tokens))} (${escapeHtml(formatPercent(sa.cache_hit_rate, 0))})</span>
+                    <span>输出 ${escapeHtml(formatTokens(sa.output_tokens))}</span>
+                  </div>
+                </button>
+              `;
+            })
+            .join("")}</div>`
+        : "";
+
+      subagentsSectionHtml = `
+        <div class="ctx-sa-block">
+          <button type="button" id="ctx-subagents-toggle" class="ctx-collapse-btn" aria-expanded="${
+            state.usageSubagentsExpanded ? "true" : "false"
+          }">
+            <span>子代理明细（${subagents.length}）</span>
+            <span>${state.usageSubagentsExpanded ? "▾" : "▸"}</span>
+          </button>
+          ${subagentsListHtml}
+        </div>
+      `;
+    }
+
+    layer3Html = `
+      <section class="ctx-section">
+        <div class="ctx-sec-head">
+          <span class="ctx-sec-title">分模型明细</span>
+        </div>
+        <div class="ctx-model-list">${byModelHtml}</div>
+        ${subagentsSectionHtml}
+      </section>
+    `;
+  }
+
   body.innerHTML = `
-    <div class="ctx-summary-card">
-      <div class="ctx-summary-head">
-        <span class="ctx-big-num">${escapeHtml(headline)}</span>
+    <section class="ctx-section">
+      <div class="ctx-sec-head">
+        <span class="ctx-sec-title">当前窗口</span>
         <span class="ctx-model-badge">${escapeHtml(cs.model || "未知模型")}</span>
       </div>
-      ${
-        lim > 0
-          ? `<div class="ctx-bar-lg ${barCls}"><span style="width:${pct.toFixed(1)}%"></span></div>`
-          : ""
-      }
-      <div class="ctx-note">
+      <div class="ctx-card">
+        <div class="ctx-window-top">
+          <span class="ctx-big-num">${escapeHtml(headline)}</span>
+        </div>
         ${
-          cs.just_compacted
-            ? "等待下一轮对话重新计算活跃上下文与缓存命中率。"
-            : remaining !== null
-            ? `距 ${formatTokens(lim)} 上限约剩 ${formatTokens(remaining)} tokens（本机实测接近 ${formatTokens(lim)} 时会自动触发压缩）。`
-            : "该模型未配置固定上下文上限，仅展示绝对 token 数。"
+          lim > 0
+            ? `<div class="ctx-bar-lg ${barCls}"><span style="width:${pct.toFixed(1)}%"></span></div>`
+            : ""
         }
+        <div class="ctx-subline">${escapeHtml(windowSubline)}</div>
+        <div class="ctx-mini-grid">
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">本轮新增</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(cs.last_input_tokens))}</span>
+          </div>
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">本轮命中</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(cs.last_cache_read_tokens))} <span class="ctx-inline-rate">${escapeHtml(formatPercent(cs.last_cache_hit_rate, 0))}</span></span>
+          </div>
+          <div class="ctx-mini-stat">
+            <span class="ctx-mini-label">本轮输出</span>
+            <span class="ctx-mini-val">${escapeHtml(formatTokens(cs.last_output_tokens))}</span>
+          </div>
+        </div>
       </div>
-    </div>
+    </section>
 
-    <div class="ctx-grid">
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">本轮缓存命中率</span>
-        <span class="ctx-stat-val">${escapeHtml(formatPercent(cs.last_cache_hit_rate, 1))}</span>
+    <section class="ctx-section">
+      <div class="ctx-sec-head">
+        <div class="ctx-sec-title-wrap">
+          <span class="ctx-sec-title">累计消耗</span>
+          ${usageSubhead ? `<span class="ctx-sec-sub">${escapeHtml(usageSubhead)}</span>` : ""}
+        </div>
+        <button type="button" id="ctx-usage-refresh-btn" class="btn-ghost ctx-refresh-btn" ${
+          state.usageLoading ? "disabled" : ""
+        }>
+          ${state.usageLoading ? "刷新中…" : "刷新"}
+        </button>
       </div>
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">本段累计命中率</span>
-        <span class="ctx-stat-val">${escapeHtml(formatPercent(cs.segment_cache_hit_rate, 1))}</span>
-      </div>
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">本轮命中缓存</span>
-        <span class="ctx-stat-val">${escapeHtml(formatTokens(cs.last_cache_read_tokens))}</span>
-      </div>
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">本轮新增未命中</span>
-        <span class="ctx-stat-val">${escapeHtml(formatTokens(cs.last_input_tokens))}</span>
-      </div>
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">整会话累计命中率</span>
-        <span class="ctx-stat-val">${escapeHtml(formatPercent(cs.total_cache_hit_rate, 1))}</span>
-      </div>
-      <div class="ctx-stat">
-        <span class="ctx-stat-label">已压缩 / 推理轮次</span>
-        <span class="ctx-stat-val">${cs.checkpoint_count || 0} 次 / ${cs.planner_turns || 0} 轮</span>
-      </div>
-    </div>
+      ${usageSummaryHtml}
+    </section>
 
-    <div class="ctx-handoff-wrap">
+    ${layer3Html}
+
+    <section class="ctx-section ctx-handoff-wrap">
       <button type="button" id="ctx-start-handoff-btn" class="${
         pct >= 75 ? "btn-primary" : "btn-outline"
       } btn-block" ${state.activeDetail?.meta?.status === "running" ? "disabled" : ""}>
@@ -1429,10 +1630,10 @@ function renderContextModalBody(cs) {
         ${
           state.activeDetail?.meta?.status === "running"
             ? "当前会话仍在运行，结束后即可发起一键接力。"
-            : "锁屏可用：由当前会话提炼精简交接单后，自动在同项目以 0% 上下文新开会话。"
+            : "锁屏可用：提炼精简交接单后，在同项目以 0% 上下文新开会话。"
         }
       </div>
-    </div>
+    </section>
   `;
 }
 
@@ -1498,11 +1699,43 @@ function scheduleHandoffPoll(jobId) {
   }, 1500);
 }
 
+async function fetchConversationUsage(cid, { force = false } = {}) {
+  if (!cid) return;
+  if (state.usageLoading && state.usageCid === cid) return;
+  if (!force && state.usageCid === cid && state.usageData) return;
+
+  state.usageCid = cid;
+  state.usageLoading = true;
+  state.usageError = null;
+  if (!$("ctx-modal").classList.contains("hidden")) {
+    renderContextModalBody(state.activeDetail?.context_stats);
+  }
+
+  try {
+    const data = await api(`/api/conversations/${encodeURIComponent(cid)}/usage`);
+    if (cid !== state.activeConvId || state.usageCid !== cid) return;
+    state.usageData = data;
+    state.usageError = null;
+  } catch (err) {
+    if (cid !== state.activeConvId || state.usageCid !== cid) return;
+    state.usageError = err.message || "获取用量失败";
+  } finally {
+    if (cid === state.activeConvId && state.usageCid === cid) {
+      state.usageLoading = false;
+      if (!$("ctx-modal").classList.contains("hidden")) {
+        renderContextModalBody(state.activeDetail?.context_stats);
+      }
+    }
+  }
+}
+
 function openContextModal() {
+  const cid = state.activeConvId;
   const cs = state.activeDetail?.context_stats;
-  if (!cs) return;
-  renderContextModalBody(cs);
+  if (!cid || !cs) return;
   $("ctx-modal").classList.remove("hidden");
+  renderContextModalBody(cs);
+  fetchConversationUsage(cid, { force: true });
 }
 
 function formatQuotaWindowLabel(bucket) {
@@ -1650,6 +1883,7 @@ function renderQuotaModal() {
 }
 
 async function openQuotaModal() {
+  if (!state.canCheckQuota) return;
   const modal = $("quota-modal");
   if (!modal) return;
   modal.classList.remove("hidden");
@@ -1672,6 +1906,7 @@ async function openQuotaModal() {
 }
 
 async function refreshQuotaManual() {
+  if (!state.canCheckQuota) return;
   if (state.quotaLoading) return;
   state.quotaLoading = true;
   if (state.quotaSnapshot) {
@@ -2095,10 +2330,9 @@ function copyOpenDetailsState(oldEl, newEl) {
   const previous = new Map(Array.from(oldEl.querySelectorAll("details[data-fold]"), (d) => [d.dataset.fold, d]));
   for (const detail of newEl.querySelectorAll("details[data-fold]")) {
     const old = previous.get(detail.dataset.fold);
-    if (!old || (detail.matches(".failed") && !old.matches(".failed"))) continue;
+    if (!old) continue;
     // Preserve manual toggles within a phase, never carry a live open state into history.
     if (detail.hasAttribute("data-live") !== old.hasAttribute("data-live")) continue;
-    if (detail.querySelector(".failed") && !old.querySelector(".failed")) continue;
     detail.open = old.open;
   }
   if (oldEl.matches("details")) newEl.open = oldEl.open;
@@ -3208,6 +3442,26 @@ function bindEvents() {
   $("ctx-modal-body").addEventListener("click", (ev) => {
     if (ev.target.closest("#ctx-start-handoff-btn")) {
       openHandoffModal();
+      return;
+    }
+    if (
+      ev.target.closest("#ctx-usage-refresh-btn") ||
+      ev.target.closest("#ctx-usage-retry-btn")
+    ) {
+      if (state.activeConvId) {
+        fetchConversationUsage(state.activeConvId, { force: true });
+      }
+      return;
+    }
+    if (ev.target.closest("#ctx-subagents-toggle")) {
+      state.usageSubagentsExpanded = !state.usageSubagentsExpanded;
+      renderContextModalBody(state.activeDetail?.context_stats);
+      return;
+    }
+    const jump = ev.target.closest("[data-jump-cid]");
+    if (jump && jump.dataset.jumpCid) {
+      $("ctx-modal").classList.add("hidden");
+      location.hash = `#/c/${jump.dataset.jumpCid}`;
     }
   });
   $("handoff-banner").addEventListener("click", (ev) => {

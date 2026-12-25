@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -476,6 +477,641 @@ print({self.SAMPLE_AGY_OUTPUT!r})
             self.assertEqual(status, 503)
             self.assertFalse(snap["available"])
             self.assertIn("agy", snap["error"])
+
+
+class TestConversationUsage(unittest.TestCase):
+    MAIN_CID = "11111111-1111-1111-1111-111111111111"
+    SUB1_CID = "22222222-2222-2222-2222-222222222222"
+    SUB2_CID = "33333333-3333-3333-3333-333333333333"
+    SUB3_CID = "44444444-4444-4444-4444-444444444444"
+    FALLBACK_CID = "55555555-5555-5555-5555-555555555555"
+    MISSING_CID = "66666666-6666-6666-6666-666666666666"
+
+    def _write_transcript(self, app_dir: Path, cid: str, lines: list[str]) -> None:
+        tpath = app_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    def _create_db(self, app_dir: Path, rows: list[tuple]) -> None:
+        db_path = app_dir / "conversation_summaries.db"
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    agent_name TEXT,
+                    status TEXT,
+                    killed INTEGER,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    last_modified_time TEXT,
+                    not_fully_idle INTEGER
+                )
+                """
+            )
+            con.executemany(
+                """
+                INSERT INTO conversation_summaries (
+                    conversation_id, title, agent_name, status, killed,
+                    parent_conversation_id, nesting_depth, last_modified_time, not_fully_idle
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_scan_transcript_usage_single_multi_empty_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                }
+            )
+            # Missing transcript
+            missing = mod._scan_transcript_usage(self.MISSING_CID)
+            self.assertEqual(missing["turns"], 0)
+            self.assertEqual(missing["models"], [])
+            self.assertEqual(missing["last_context_tokens"], 0)
+
+            # Empty transcript
+            self._write_transcript(app_dir, self.FALLBACK_CID, [])
+            empty = mod._scan_transcript_usage(self.FALLBACK_CID)
+            self.assertEqual(empty["turns"], 0)
+            self.assertEqual(empty["by_model"], {})
+
+            # Single model
+            self._write_transcript(
+                app_dir,
+                self.SUB1_CID,
+                [
+                    json.dumps({"type": "USER_INPUT", "content": "hi"}),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-hydrogen",
+                            "input_tokens": 100,
+                            "cache_read_tokens": 900,
+                            "output_tokens": 50,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-hydrogen",
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 0,
+                        }
+                    ),
+                ],
+            )
+            single = mod._scan_transcript_usage(self.SUB1_CID)
+            self.assertEqual(single["turns"], 1)
+            self.assertEqual(single["models"], ["gemini-4-hydrogen"])
+            self.assertEqual(single["last_context_tokens"], 1000)
+
+            # Multi-model switching + invalid json + missing model -> unknown
+            self._write_transcript(
+                app_dir,
+                self.MAIN_CID,
+                [
+                    "{bad json with PLANNER_RESPONSE",
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon",
+                            "input_tokens": 200,
+                            "cache_read_tokens": 800,
+                            "output_tokens": 100,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "",
+                            "input_tokens": 50,
+                            "cache_read_tokens": 150,
+                            "output_tokens": 20,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon",
+                            "input_tokens": 300,
+                            "cache_read_tokens": 1700,
+                            "output_tokens": 80,
+                        }
+                    ),
+                ],
+            )
+            multi = mod._scan_transcript_usage(self.MAIN_CID)
+            self.assertEqual(multi["turns"], 3)
+            self.assertEqual(multi["models"], ["gemini-4-neon", "unknown"])
+            self.assertEqual(multi["input_tokens"], 550)
+            self.assertEqual(multi["cache_read_tokens"], 2650)
+            self.assertEqual(multi["output_tokens"], 200)
+            self.assertEqual(multi["last_context_tokens"], 2000)
+            self.assertEqual(multi["by_model"]["gemini-4-neon"]["turns"], 2)
+            self.assertEqual(multi["by_model"]["unknown"]["turns"], 1)
+
+    def test_get_conversation_usage_summary_tree_cycle_fallback_and_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            # Cycle in DB: MAIN -> SUB1 (running) -> SUB3 (killed, depth 2) -> MAIN (cycle back)
+            # and MAIN -> SUB2 (idle, higher tokens than SUB3, same model as SUB1)
+            self._create_db(
+                app_dir,
+                [
+                    (self.MAIN_CID, "主控会话", "", "CASCADE_RUN_STATUS_IDLE", 0, "", 0, "2026-12-12T10:00:00Z", 0),
+                    (self.SUB1_CID, "子代理1", "research", "CASCADE_RUN_STATUS_RUNNING", 0, self.MAIN_CID, 1, "2026-12-12T10:03:00Z", 0),
+                    (self.SUB2_CID, "子代理2", "coder", "CASCADE_RUN_STATUS_IDLE", 0, self.MAIN_CID, 1, "2026-12-12T10:02:00Z", 0),
+                    (self.SUB3_CID, "孙代理3", "reviewer", "CASCADE_RUN_STATUS_RUNNING", 1, self.SUB1_CID, 2, "2026-12-12T10:01:00Z", 1),
+                    # Extra cycle edge: SUB3 claims MAIN as child? No, simulate cycle by having a child point to SUB1
+                ],
+            )
+            # Explicitly test cycle where SUB3's child is SUB1 (already visited)
+            con = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
+            con.execute(
+                """
+                UPDATE conversation_summaries
+                SET parent_conversation_id = ?
+                WHERE conversation_id = ?
+                """,
+                (self.SUB3_CID, self.MAIN_CID),
+            )
+            con.commit()
+            con.close()
+
+            self._write_transcript(
+                app_dir,
+                self.MAIN_CID,
+                [
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 100, "cache_read_tokens": 300, "output_tokens": 50}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 50, "cache_read_tokens": 50, "output_tokens": 20}),
+                ],
+            )
+            self._write_transcript(
+                app_dir,
+                self.SUB1_CID,
+                [
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen", "input_tokens": 10, "cache_read_tokens": 90, "output_tokens": 20}),
+                ],
+            )
+            self._write_transcript(
+                app_dir,
+                self.SUB2_CID,
+                [
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen", "input_tokens": 500, "cache_read_tokens": 1500, "output_tokens": 200}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 100, "cache_read_tokens": 100, "output_tokens": 40}),
+                ],
+            )
+            self._write_transcript(
+                app_dir,
+                self.SUB3_CID,
+                [
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "input_tokens": 40, "cache_read_tokens": 160, "output_tokens": 30}),
+                ],
+            )
+            # Fallback transcript without DB row
+            self._write_transcript(
+                app_dir,
+                self.FALLBACK_CID,
+                [
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 30, "cache_read_tokens": 70, "output_tokens": 10}),
+                ],
+            )
+
+            token = "usage-secret-token"
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-usage-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_PORT": "0",
+                    "BOARD_ACCESS_TOKEN": token,
+                }
+            )
+
+            # 1. Main + descendants summary (with cycle MAIN <- SUB3)
+            summary = mod.get_conversation_usage_summary(self.MAIN_CID)
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertTrue(summary["is_subagent"])  # parent_conversation_id was set to SUB3_CID to form cycle
+            self.assertEqual(summary["totals"]["subagent_count"], 3)
+            self.assertEqual(summary["totals"]["session_count"], 4)
+            self.assertEqual(summary["totals"]["turns"], 6)
+            self.assertEqual(summary["totals"]["input_tokens"], 800)
+            self.assertEqual(summary["totals"]["cache_read_tokens"], 2200)
+            self.assertEqual(summary["totals"]["output_tokens"], 360)
+            self.assertEqual(summary["totals"]["total_tokens"], 3360)
+            self.assertAlmostEqual(summary["totals"]["cache_hit_rate"], round(2200 / 3000, 4))
+
+            self.assertEqual(summary["roles"]["main"]["session_count"], 1)
+            self.assertEqual(summary["roles"]["main"]["turns"], 2)
+            self.assertEqual(summary["roles"]["main"]["total_tokens"], 570)
+            self.assertEqual(summary["roles"]["subagents"]["session_count"], 3)
+            self.assertEqual(summary["roles"]["subagents"]["turns"], 4)
+            self.assertEqual(summary["roles"]["subagents"]["total_tokens"], 2790)
+
+            # by_model: main first (neon 450, carbon 120), then subagent (hydrogen 2320, carbon 470)
+            bm = summary["by_model"]
+            self.assertEqual(
+                [(x["role"], x["model"], x["session_count"], x["total_tokens"]) for x in bm],
+                [
+                    ("main", "gemini-4-neon", 1, 450),
+                    ("main", "gemini-4-carbon", 1, 120),
+                    ("subagent", "gemini-4-hydrogen", 2, 2320),
+                    ("subagent", "gemini-4-carbon", 2, 470),
+                ],
+            )
+
+            # subagents: running first (SUB1: 120), then by total_tokens desc (SUB2: 2440, SUB3 killed: 230)
+            sas = summary["subagents"]
+            self.assertEqual([x["id"] for x in sas], [self.SUB1_CID, self.SUB2_CID, self.SUB3_CID])
+            self.assertEqual(sas[0]["status"], "running")
+            self.assertFalse(sas[0]["killed"])
+            self.assertEqual(sas[2]["status"], "killed")
+            self.assertTrue(sas[2]["killed"])
+            self.assertEqual(sas[2]["nesting_depth"], 2)
+
+            # 2. Fallback without DB row
+            fb = mod.get_conversation_usage_summary(self.FALLBACK_CID)
+            self.assertIsNotNone(fb)
+            assert fb is not None
+            self.assertFalse(fb["is_subagent"])
+            self.assertEqual(fb["totals"]["subagent_count"], 0)
+            self.assertEqual(fb["totals"]["total_tokens"], 110)
+
+            # 3. Missing altogether -> None
+            self.assertIsNone(mod.get_conversation_usage_summary(self.MISSING_CID))
+
+            # 4. HTTP GET /api/conversations/<cid>/usage
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            try:
+                def req(path: str):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", path, headers=auth_hdr)
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                st, body = req(f"/api/conversations/{self.MAIN_CID}/usage")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["conversation_id"], self.MAIN_CID)
+                self.assertEqual(body["totals"]["total_tokens"], 3360)
+
+                st, _ = req("/api/conversations/not-a-uuid/usage")
+                self.assertEqual(st, 400)
+
+                st, _ = req(f"/api/conversations/{self.MISSING_CID}/usage")
+                self.assertEqual(st, 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
+class TestCliProjectFiltering(unittest.TestCase):
+    DESKTOP_PROJECT_ID = "11111111-1111-4111-8111-111111111111"
+    DESKTOP_RUN_CID = "aaaaaaaa-1111-4111-8111-111111111111"
+    DESKTOP_SUB_CID = "aaaaaaaa-2222-4111-8111-111111111111"
+    DESKTOP_IDLE_CID = "aaaaaaaa-3333-4111-8111-111111111111"
+    OUTSIDE_CID = "aaaaaaaa-4444-4111-8111-111111111111"
+    NULL_META_CID = "aaaaaaaa-5555-4111-8111-111111111111"
+    CLI_STD_CID = "bbbbbbbb-1111-4111-8111-111111111111"
+    CLI_SUB_CID = "bbbbbbbb-2222-4111-8111-111111111111"
+    CLI_LEGACY_CID = "bbbbbbbb-3333-4111-8111-111111111111"
+    CLI_PROJ_ONLY_CID = "bbbbbbbb-4444-4111-8111-111111111111"
+
+    def _create_full_db(self, app_dir: Path, rows: list[tuple]) -> None:
+        db_path = app_dir / "conversation_summaries.db"
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    source TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_user_input_time TEXT
+                )
+                """
+            )
+            con.executemany(
+                """
+                INSERT INTO conversation_summaries (
+                    conversation_id, title, preview, step_count, last_modified_time,
+                    workspace_uris, status, source, project_id, parent_conversation_id,
+                    not_fully_idle, killed, last_user_input_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _write_projects(self, projects_dir: Path) -> None:
+        projects_dir.mkdir(parents=True, exist_ok=True)
+        (projects_dir / f"{self.DESKTOP_PROJECT_ID}.json").write_text(
+            json.dumps({"id": self.DESKTOP_PROJECT_ID, "name": "Desktop App"}),
+            encoding="utf-8",
+        )
+        (projects_dir / "default-cli-project.json").write_text(
+            json.dumps({"id": "default-cli-project", "name": "CLI Project"}),
+            encoding="utf-8",
+        )
+        (projects_dir / "outside-of-project.json").write_text(
+            json.dumps({"id": "outside-of-project", "name": "Outside"}),
+            encoding="utf-8",
+        )
+
+    def test_cli_sessions_and_project_are_excluded_while_desktop_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "antigravity"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            projects_dir = root / "projects"
+            self._write_projects(projects_dir)
+
+            self._create_full_db(
+                app_dir,
+                [
+                    (
+                        self.DESKTOP_RUN_CID,
+                        "Desktop Running",
+                        "desktop running preview",
+                        12,
+                        "2026-12-16 10:10:00+00:00",
+                        '["file:///Users/test/app"]',
+                        "CASCADE_RUN_STATUS_RUNNING",
+                        "",
+                        self.DESKTOP_PROJECT_ID,
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:09:00+00:00",
+                    ),
+                    (
+                        self.DESKTOP_SUB_CID,
+                        "Desktop Subagent",
+                        "",
+                        3,
+                        "2026-12-16 10:10:05+00:00",
+                        '["file:///Users/test/app"]',
+                        "CASCADE_RUN_STATUS_RUNNING",
+                        "",
+                        self.DESKTOP_PROJECT_ID,
+                        self.DESKTOP_RUN_CID,
+                        0,
+                        0,
+                        "2026-12-16 10:10:01+00:00",
+                    ),
+                    (
+                        self.DESKTOP_IDLE_CID,
+                        "Desktop Idle",
+                        "desktop idle preview",
+                        8,
+                        "2026-12-16 10:05:00+00:00",
+                        '["file:///Users/test/app"]',
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "",
+                        self.DESKTOP_PROJECT_ID,
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:04:00+00:00",
+                    ),
+                    (
+                        self.OUTSIDE_CID,
+                        "Outside Desktop",
+                        "outside preview",
+                        4,
+                        "2026-12-16 10:03:00+00:00",
+                        "",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "",
+                        "outside-of-project",
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:02:00+00:00",
+                    ),
+                    (
+                        self.NULL_META_CID,
+                        "Null Meta Desktop",
+                        "null meta preview",
+                        2,
+                        "2026-12-16 10:02:00+00:00",
+                        "",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        None,
+                        None,
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:01:00+00:00",
+                    ),
+                    (
+                        self.CLI_STD_CID,
+                        "CLI Headless Session",
+                        "cli headless preview",
+                        15,
+                        "2026-12-16 10:20:00+00:00",
+                        '["file:///Users/test/workspace"]',
+                        "CASCADE_RUN_STATUS_RUNNING",
+                        "CORTEX_TRAJECTORY_SOURCE_CLI",
+                        "default-cli-project",
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:19:00+00:00",
+                    ),
+                    (
+                        self.CLI_SUB_CID,
+                        "CLI Headless Subagent",
+                        "",
+                        4,
+                        "2026-12-16 10:20:05+00:00",
+                        '["file:///Users/test/workspace"]',
+                        "CASCADE_RUN_STATUS_RUNNING",
+                        "CORTEX_TRAJECTORY_SOURCE_CLI",
+                        "default-cli-project",
+                        self.CLI_STD_CID,
+                        0,
+                        0,
+                        "2026-12-16 10:20:01+00:00",
+                    ),
+                    (
+                        self.CLI_LEGACY_CID,
+                        "Legacy CLI Session",
+                        "legacy cli preview",
+                        6,
+                        "2026-12-16 10:18:00+00:00",
+                        '["file:///tmp"]',
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "CORTEX_TRAJECTORY_SOURCE_CLI",
+                        "",
+                        "",
+                        0,
+                        0,
+                        "2026-12-16 10:17:00+00:00",
+                    ),
+                    (
+                        self.CLI_PROJ_ONLY_CID,
+                        "CLI Project Empty Source",
+                        "cli proj only",
+                        5,
+                        "2099-01-01 00:00:00+00:00",
+                        "",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "",
+                        "default-cli-project",
+                        "",
+                        0,
+                        0,
+                        "2099-01-01 00:00:00+00:00",
+                    ),
+                ],
+            )
+
+            token = "cli-filter-test-token"
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(app_dir),
+                    "BOARD_SIDECAR_ID": "agy-remote-cli-filter-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_PORT": "0",
+                    "BOARD_ACCESS_TOKEN": token,
+                }
+            )
+            mod.PROJECTS_DIR = projects_dir
+            mod.fetch_ls_annotations_map = lambda include_archived=False: {}
+            # Pin baseline earlier than desktop idle sessions so unread counting is deterministic
+            mod.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            mod.READ_STATE_PATH.write_text(
+                json.dumps({"baseline_ts": 1.0, "seen": {}, "forced_unread": []}),
+                encoding="utf-8",
+            )
+            mod._READ_STATE_CACHE = None
+
+            # 1. Default conversation listing excludes all CLI sessions & CLI Project
+            data = mod.list_projects_and_conversations(limit=50)
+            returned_ids = {c["id"] for c in data["conversations"]}
+            self.assertEqual(
+                returned_ids,
+                {
+                    self.DESKTOP_RUN_CID,
+                    self.DESKTOP_IDLE_CID,
+                    self.OUTSIDE_CID,
+                    self.NULL_META_CID,
+                },
+            )
+            self.assertEqual(data["total_running"], 1)
+            self.assertEqual(data["total_unread"], 3)
+
+            by_id = {c["id"]: c for c in data["conversations"]}
+            self.assertEqual(by_id[self.DESKTOP_RUN_CID]["subagent_count"], 1)
+            self.assertEqual(by_id[self.DESKTOP_RUN_CID]["running_subagent_count"], 1)
+
+            project_ids = [p["id"] for p in data["projects"]]
+            self.assertNotIn("default-cli-project", project_ids)
+            self.assertIn(self.DESKTOP_PROJECT_ID, project_ids)
+            self.assertIn("outside-of-project", project_ids)
+
+            # 2. Explicit CLI project filter or include_subagents still excludes CLI rows
+            cli_only = mod.list_projects_and_conversations(
+                project_id="default-cli-project", include_subagents=True, limit=50
+            )
+            self.assertEqual(cli_only["conversations"], [])
+            self.assertEqual(cli_only["total_matched"], 0)
+            self.assertNotIn("default-cli-project", [p["id"] for p in cli_only["projects"]])
+
+            with_subs = mod.list_projects_and_conversations(include_subagents=True, limit=50)
+            self.assertEqual(
+                {c["id"] for c in with_subs["conversations"]},
+                {
+                    self.DESKTOP_RUN_CID,
+                    self.DESKTOP_SUB_CID,
+                    self.DESKTOP_IDLE_CID,
+                    self.OUTSIDE_CID,
+                    self.NULL_META_CID,
+                },
+            )
+
+            # 3. Watcher SQL excludes CLI sessions (including CLI subagents)
+            watcher_ids = {r[0] for r in mod._fetch_watcher_summary_rows(limit=120)}
+            self.assertEqual(
+                watcher_ids,
+                {
+                    self.DESKTOP_RUN_CID,
+                    self.DESKTOP_SUB_CID,
+                    self.DESKTOP_IDLE_CID,
+                    self.OUTSIDE_CID,
+                    self.NULL_META_CID,
+                },
+            )
+
+            # 4. _mark_all_read ignores future-timestamped CLI idle rows
+            before_mark = time.time()
+            mod._mark_all_read()
+            st = mod._load_read_state()
+            self.assertLess(st["baseline_ts"], before_mark + 60.0)
+
+            # 5. End-to-end HTTP GET /api/conversations matches
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/api/conversations?limit=50",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(
+                        {c["id"] for c in body["conversations"]},
+                        {
+                            self.DESKTOP_RUN_CID,
+                            self.DESKTOP_IDLE_CID,
+                            self.OUTSIDE_CID,
+                            self.NULL_META_CID,
+                        },
+                    )
+                    self.assertNotIn(
+                        "default-cli-project", [p["id"] for p in body["projects"]]
+                    )
+                finally:
+                    conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
