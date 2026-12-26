@@ -13,8 +13,14 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.media.ExifInterface;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -81,6 +87,13 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_POST_NOTIFICATIONS = 1002;
     private static final long MAX_SHARE_UPLOAD_BYTES = 25L * 1024L * 1024L;
+    private static final long IMAGE_COMPRESS_MIN_BYTES = 150L * 1024L;
+    private static final int IMAGE_COMPRESS_MAX_LONG_NORMAL = 1600;
+    private static final int IMAGE_COMPRESS_MAX_SHORT_TALL = 1080;
+    private static final int IMAGE_COMPRESS_MAX_LONG_HARD = 8192;
+    private static final double IMAGE_COMPRESS_TALL_ASPECT = 1.85;
+    private static final int IMAGE_COMPRESS_JPEG_QUALITY = 78;
+    private static final double IMAGE_COMPRESS_MAX_RATIO = 0.95;
     private static final int MAX_SHARE_FILES = 12;
     private static final String PREFS_APP = "agy_remote_app_prefs";
     private static final String KEY_NOTIF_ASKED = "notif_perm_asked";
@@ -858,6 +871,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
             File tmpFile = null;
+            File compressedFile = null;
             try {
                 String mime = getContentResolver().getType(uri);
                 if (mime == null || mime.trim().isEmpty()) {
@@ -886,12 +900,30 @@ public class MainActivity extends Activity {
                     throw new RuntimeException("跳过空文件：" + displayName);
                 }
 
-                JSONObject att = uploadTempFileToBoard(tmpFile, displayName, mime);
+                File uploadFile = tmpFile;
+                String uploadName = displayName;
+                String uploadMime = mime;
+                if (shouldCompressImageFile(displayName, mime, total)) {
+                    compressedFile = compressImageToJpeg(tmpFile);
+                    if (compressedFile != null
+                            && compressedFile.length() > 0L
+                            && compressedFile.length() < total * IMAGE_COMPRESS_MAX_RATIO) {
+                        uploadFile = compressedFile;
+                        uploadName = renameImageToJpg(displayName);
+                        uploadMime = "image/jpeg";
+                    }
+                }
+
+                JSONObject att = uploadTempFileToBoard(uploadFile, uploadName, uploadMime);
                 attachments.put(att);
             } catch (Exception ex) {
                 String msg = ex.getMessage();
                 errors.put(msg != null && !msg.isEmpty() ? msg : "上传分享文件失败");
             } finally {
+                if (compressedFile != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    compressedFile.delete();
+                }
                 if (tmpFile != null) {
                     //noinspection ResultOfMethodCallIgnored
                     tmpFile.delete();
@@ -949,6 +981,173 @@ public class MainActivity extends Activity {
         if (m.contains("json")) return ".json";
         if (m.startsWith("text/")) return ".txt";
         return ".bin";
+    }
+
+    private boolean shouldCompressImageFile(String name, String mime, long sizeBytes) {
+        if (sizeBytes < IMAGE_COMPRESS_MIN_BYTES) return false;
+        String m = mime == null ? "" : mime.toLowerCase().trim();
+        String n = name == null ? "" : name.toLowerCase().trim();
+        if ("image/gif".equals(m) || "image/svg+xml".equals(m) || n.endsWith(".gif") || n.endsWith(".svg")) {
+            return false;
+        }
+        return m.startsWith("image/")
+                || n.endsWith(".png")
+                || n.endsWith(".jpg")
+                || n.endsWith(".jpeg")
+                || n.endsWith(".webp")
+                || n.endsWith(".bmp")
+                || n.endsWith(".heic")
+                || n.endsWith(".heif")
+                || n.endsWith(".avif");
+    }
+
+    private String renameImageToJpg(String name) {
+        String base = name == null ? "" : name.trim();
+        if (base.isEmpty()) return "image.jpg";
+        String lower = base.toLowerCase();
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return base;
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) return base.substring(0, dot) + ".jpg";
+        return base + ".jpg";
+    }
+
+    private File compressImageToJpeg(File srcFile) {
+        File outFile = null;
+        Bitmap decoded = null;
+        Bitmap transformed = null;
+        Bitmap canvasBmp = null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(srcFile.getAbsolutePath(), bounds);
+            int rawW = bounds.outWidth;
+            int rawH = bounds.outHeight;
+            if (rawW <= 0 || rawH <= 0) return null;
+
+            int orientation = ExifInterface.ORIENTATION_NORMAL;
+            try {
+                ExifInterface exif = new ExifInterface(srcFile.getAbsolutePath());
+                orientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                );
+            } catch (Throwable ignored) {
+            }
+
+            boolean swapWH = orientation == ExifInterface.ORIENTATION_ROTATE_90
+                    || orientation == ExifInterface.ORIENTATION_ROTATE_270
+                    || orientation == ExifInterface.ORIENTATION_TRANSPOSE
+                    || orientation == ExifInterface.ORIENTATION_TRANSVERSE;
+            int visualW = swapWH ? rawH : rawW;
+            int visualH = swapWH ? rawW : rawH;
+            int shortSide = Math.min(visualW, visualH);
+            int longSide = Math.max(visualW, visualH);
+            double aspect = (double) longSide / (double) shortSide;
+            double scale = 1.0;
+            if (aspect <= IMAGE_COMPRESS_TALL_ASPECT) {
+                if (longSide > IMAGE_COMPRESS_MAX_LONG_NORMAL) {
+                    scale = (double) IMAGE_COMPRESS_MAX_LONG_NORMAL / (double) longSide;
+                }
+            } else {
+                if (shortSide > IMAGE_COMPRESS_MAX_SHORT_TALL) {
+                    scale = (double) IMAGE_COMPRESS_MAX_SHORT_TALL / (double) shortSide;
+                }
+                if (longSide * scale > IMAGE_COMPRESS_MAX_LONG_HARD) {
+                    scale = (double) IMAGE_COMPRESS_MAX_LONG_HARD / (double) longSide;
+                }
+            }
+            int dstW = Math.max(1, (int) Math.round(visualW * scale));
+            int dstH = Math.max(1, (int) Math.round(visualH * scale));
+            int reqRawW = swapWH ? dstH : dstW;
+            int reqRawH = swapWH ? dstW : dstH;
+
+            int sampleSize = 1;
+            while ((rawW / (sampleSize * 2)) >= reqRawW && (rawH / (sampleSize * 2)) >= reqRawH) {
+                sampleSize *= 2;
+            }
+
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sampleSize;
+            decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            decoded = BitmapFactory.decodeFile(srcFile.getAbsolutePath(), decodeOpts);
+            if (decoded == null || decoded.getWidth() <= 0 || decoded.getHeight() <= 0) {
+                return null;
+            }
+
+            Matrix matrix = new Matrix();
+            float sx = (float) reqRawW / (float) decoded.getWidth();
+            float sy = (float) reqRawH / (float) decoded.getHeight();
+            matrix.postScale(sx, sy);
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_180:
+                    matrix.postRotate(180f);
+                    break;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    matrix.postScale(1f, -1f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSPOSE:
+                    matrix.postRotate(90f);
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_90:
+                    matrix.postRotate(90f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSVERSE:
+                    matrix.postRotate(-90f);
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_270:
+                    matrix.postRotate(-90f);
+                    break;
+                default:
+                    break;
+            }
+
+            transformed = Bitmap.createBitmap(
+                    decoded, 0, 0, decoded.getWidth(), decoded.getHeight(), matrix, true
+            );
+            canvasBmp = Bitmap.createBitmap(
+                    transformed.getWidth(), transformed.getHeight(), Bitmap.Config.ARGB_8888
+            );
+            Canvas canvas = new Canvas(canvasBmp);
+            canvas.drawColor(Color.WHITE);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+            canvas.drawBitmap(transformed, 0f, 0f, paint);
+
+            outFile = File.createTempFile("agy_share_cmp_", ".jpg", getCacheDir());
+            try (OutputStream out = new FileOutputStream(outFile)) {
+                if (!canvasBmp.compress(Bitmap.CompressFormat.JPEG, IMAGE_COMPRESS_JPEG_QUALITY, out)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    return null;
+                }
+            }
+            if (outFile.length() <= 0L || outFile.length() >= srcFile.length() * IMAGE_COMPRESS_MAX_RATIO) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+                return null;
+            }
+            return outFile;
+        } catch (Throwable ignored) {
+            if (outFile != null) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+            return null;
+        } finally {
+            if (canvasBmp != null && canvasBmp != transformed && canvasBmp != decoded) {
+                canvasBmp.recycle();
+            }
+            if (transformed != null && transformed != decoded) {
+                transformed.recycle();
+            }
+            if (decoded != null) {
+                decoded.recycle();
+            }
+        }
     }
 
     private JSONObject uploadTempFileToBoard(File file, String displayName, String mime) throws Exception {

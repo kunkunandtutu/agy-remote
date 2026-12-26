@@ -2550,6 +2550,139 @@ function removeQueuedAttachment(target, tempId) {
   renderAttachmentStrip(target);
 }
 
+const IMAGE_COMPRESS_MIN_BYTES = 150 * 1024;
+const IMAGE_COMPRESS_MAX_LONG_NORMAL = 1600;
+const IMAGE_COMPRESS_MAX_SHORT_TALL = 1080;
+const IMAGE_COMPRESS_MAX_LONG_HARD = 8192;
+const IMAGE_COMPRESS_TALL_ASPECT = 1.85;
+const IMAGE_COMPRESS_JPEG_QUALITY = 0.78;
+const IMAGE_COMPRESS_MAX_RATIO = 0.95;
+
+function shouldCompressImageFile(file) {
+  if (!file || file.size < IMAGE_COMPRESS_MIN_BYTES) return false;
+  const mime = String(file.type || "").toLowerCase().trim();
+  const name = String(file.name || "").toLowerCase().trim();
+  if (mime === "image/gif" || mime === "image/svg+xml" || /\.(gif|svg)$/i.test(name)) {
+    return false;
+  }
+  return mime.startsWith("image/") || /\.(png|jpe?g|webp|bmp|heic|heif|avif)$/i.test(name);
+}
+
+function computeCompressedImageSize(w, h) {
+  const shortSide = Math.min(w, h);
+  const longSide = Math.max(w, h);
+  const aspect = longSide / shortSide;
+  let scale = 1.0;
+  if (aspect <= IMAGE_COMPRESS_TALL_ASPECT) {
+    if (longSide > IMAGE_COMPRESS_MAX_LONG_NORMAL) {
+      scale = IMAGE_COMPRESS_MAX_LONG_NORMAL / longSide;
+    }
+  } else {
+    if (shortSide > IMAGE_COMPRESS_MAX_SHORT_TALL) {
+      scale = IMAGE_COMPRESS_MAX_SHORT_TALL / shortSide;
+    }
+    if (longSide * scale > IMAGE_COMPRESS_MAX_LONG_HARD) {
+      scale = IMAGE_COMPRESS_MAX_LONG_HARD / longSide;
+    }
+  }
+  return {
+    dstW: Math.max(1, Math.round(w * scale)),
+    dstH: Math.max(1, Math.round(h * scale)),
+  };
+}
+
+function renameImageToJpg(name) {
+  const base = String(name || "").trim() || "image.jpg";
+  if (/\.jpe?g$/i.test(base)) return base;
+  const dot = base.lastIndexOf(".");
+  if (dot > 0) return `${base.slice(0, dot)}.jpg`;
+  return `${base}.jpg`;
+}
+
+async function decodeImageSourceForCompression(file) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file);
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => {
+            try {
+              bitmap.close();
+            } catch {}
+          },
+        };
+      }
+      try {
+        bitmap.close();
+      } catch {}
+    } catch {}
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("image decode failed"));
+      el.src = objectUrl;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!(w > 0 && h > 0)) throw new Error("invalid image dimensions");
+    return {
+      source: img,
+      width: w,
+      height: h,
+      cleanup: () => {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {}
+      },
+    };
+  } catch (err) {
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {}
+    throw err;
+  }
+}
+
+async function maybeCompressImageForUpload(file) {
+  if (!shouldCompressImageFile(file)) return file;
+  let decoded = null;
+  try {
+    decoded = await decodeImageSourceForCompression(file);
+    const { dstW, dstH } = computeCompressedImageSize(decoded.width, decoded.height);
+    const canvas = document.createElement("canvas");
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, dstW, dstH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(decoded.source, 0, 0, dstW, dstH);
+    const blob = await new Promise((resolve) => {
+      canvas.toBlob((b) => resolve(b), "image/jpeg", IMAGE_COMPRESS_JPEG_QUALITY);
+    });
+    if (!blob || blob.size <= 0 || blob.size >= file.size * IMAGE_COMPRESS_MAX_RATIO) {
+      return file;
+    }
+    const nextName = renameImageToJpg(file.name);
+    return new File([blob], nextName, {
+      type: "image/jpeg",
+      lastModified: file.lastModified || Date.now(),
+    });
+  } catch {
+    return file;
+  } finally {
+    if (decoded && decoded.cleanup) decoded.cleanup();
+  }
+}
+
 async function uploadFilesToTarget(fileList, target) {
   const files = Array.from(fileList || []).filter(Boolean);
   if (!files.length) return;
@@ -2590,13 +2723,19 @@ async function uploadFilesToTarget(fileList, target) {
     renderAttachmentStrip(target);
 
     try {
+      const uploadFile = isImg ? await maybeCompressImageForUpload(file) : file;
+      if (uploadFile !== file) {
+        entry.name = uploadFile.name || entry.name;
+        entry.size = uploadFile.size;
+        entry.mime = uploadFile.type || "image/jpeg";
+      }
       const resp = await fetch(`/api/uploads?conversation_id=${encodeURIComponent(scope)}`, {
         method: "POST",
         headers: {
-          "Content-Type": file.type || "application/octet-stream",
+          "Content-Type": uploadFile.type || entry.mime || "application/octet-stream",
           "X-Filename": encodeURIComponent(entry.name),
         },
-        body: file,
+        body: uploadFile,
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.attachment) {
