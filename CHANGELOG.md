@@ -2,6 +2,42 @@
 
 All notable changes to **AGY Remote** are documented in this file.
 
+## [v1.4.0] - 2026-12-26
+
+### 中文更新日志
+
+- **大图上传前客户端自动压缩（Web & Android 分享）**：手机选图或系统分享大尺寸栅格图片（高清照片、长截图）时，在客户端按长边与像素上限自动降采样、校正 EXIF 方向并压缩为 JPEG 后再跨网上传（小图、GIF/动图及压缩后未显著减小的文件保留原文件直传）；Android 端采用单画布矩阵一步合成并即时回收原图位图，Web 端复用本地预览 URL 并及时释放临时 Canvas 缓冲。
+- **HTTP 传输压缩、静态 `304` 校验与首屏并行加载**：服务端启用标准库 JSON `gzip` 压缩与静态资源内存预压、`ETag` / `304 Not Modified` 响应；前端补齐 `process.js` `modulepreload` 与首屏路由数据并行预取，减少跨组网和移动网络下的串行往返轮次与下行流量。
+- **服务端增量解析与热路径缓存加速**：
+  - `_parse_transcript_items` 引入冻结边界偏移增量缓存与 `transcript_full.jsonl` 按需懒反序列化，消除长会话流式刷新时的全文件重复解析。
+  - 会话详情热路径优先复用内存注解缓存与本地 SQLite 实时运行态，避免每次刷新同步等待 `GetConversation` RPC；收敛围观运行中会话时对 `read_state.json` 的高频重复写盘。
+  - 新增项目配置目录缓存、冷空闲历史会话 `stat` 记忆、活动缓存 FIFO 渐进淘汰、`/usage` 子代理日志按 `(mtime_ns, size)` 缓存、`/tool-text` 大日志子串预筛及一键接力轮询尾部增量读取。
+- **前端流式渲染与列表交互提速**：详情流式刷新增加单飞合并与切换 `AbortController` 请求取消，避免慢网请求并发堆积与旧响应乱序回跳；执行过程组按步骤指纹缓存已渲染子块；消息滚动改为 `requestAnimationFrame` 节流并消除强制同步回流；移除列表状态/项目本地筛选后的冗余远端重拉，并为会话卡片开启 `content-visibility: auto`。
+- **Android 后台低功耗保活、单进程 Hook 合并与急停子代理联动修复**：
+  - Android 后台通知 SSE 升级为 45 秒低频心跳（服务端保留默认 15 秒向后兼容旧版 APK），增加断网免盲重连检查、后台免刷 WebView，并将纯浏览零活跃会话切后台的空转自停时间收敛至 2 分钟。
+  - `PreInvocation` 钩子将急停检查与手机远程防 `ask_question` 死锁提示合并至单 Python 进程执行，并移除顶层 `pathlib` / `re` 导入开销。
+  - 修复急停路径查询 `conversation_summaries` 主键列名的笔误（`id` → `conversation_id`），恢复本地 SQLite 快速状态判定与运行中子代理联动急停。
+
+### English highlights
+
+- **Client-Side Large Image Compression**: Automatically downscales, EXIF-orients, and JPEG-compresses large raster photos and long screenshots before upload on both the web dashboard and Android system share sheet (small images, animated images, and non-shrinking outputs fall back to original files). Android uses single-canvas affine composition to reduce peak Bitmap memory, while the web client reuses local preview object URLs and immediately releases temporary canvas buffers.
+- **HTTP `gzip`, Static `ETag`/`304`, and Parallel First-Load**: Added stdlib `gzip` compression for JSON payloads and pre-compressed static assets with `ETag` / `304 Not Modified` support, paired with `<link rel="modulepreload">` and parallel initial route prefetching to cut cross-network bytes and serial round trips.
+- **Incremental Transcript Caching & Hot-Path Server Optimizations**:
+  - Added checkpoint-offset incremental parsing for `transcript.jsonl` and lazy line deserialization for `transcript_full.jsonl`.
+  - Removed blocking per-refresh `GetConversation` RPC calls on the detail hot path in favor of live SQLite state + async cached annotations, and eliminated redundant `read_state.json` disk writes while watching running sessions.
+  - Added project metadata caching, cold-session `stat` memoization, progressive FIFO cache eviction, `(mtime_ns, size)` caching for `/usage` subagent trees, substring pre-filtering for `/tool-text`, and tail-offset reads during context handoff polling.
+- **Smoother Streaming UI & List Interactions**: Added singleflight coalescing and `AbortController` cancellation for detail/list fetches, per-step HTML caching inside active progress groups, `requestAnimationFrame`-throttled scroll handling without forced synchronous layouts, local-only tab/project filtering without redundant refetches, and `content-visibility: auto` on conversation cards.
+- **Lower-Power Android Watch Service, Combined `PreInvocation` Hook & Subagent Stop Fix**:
+  - Negotiated a 45s notification SSE heartbeat on Android (backwards-compatible with older APKs), paused blind reconnect loops while offline, skipped background WebView reloads, and shortened zero-activity background grace period to 2 minutes.
+  - Merged `PreInvocation` emergency-stop and mobile `ask_question` deadlock guard into a single lightweight Python process without `pathlib`/`re` import overhead.
+  - Fixed `conversation_summaries` primary-key column queries (`conversation_id`) on the emergency-stop path so running subagents are properly discovered and stopped together.
+
+### 升级说明 / Upgrade notes
+
+更新电脑端代码后，重新运行 `bash scripts/install.sh`（Windows 使用 `scripts\install.ps1`），然后重启 Antigravity。已有 Android 客户端可继续连接升级后的服务端；覆盖安装新版 APK（`v1.4.0` / `versionCode=5`）可同时启用后台低功耗长心跳与分享大图单画布低内存压缩。
+
+Update the desktop checkout, rerun the installer, and restart Antigravity. Existing Android clients remain fully compatible with the updated sidecar; install the `v1.4.0` (`versionCode=5`) APK to also enable the 45s low-power background heartbeat and single-canvas share compression.
+
 ## [v1.3.0] - 2026-12-25
 
 ### 中文更新日志

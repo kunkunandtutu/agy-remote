@@ -15,17 +15,24 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
-import re
 import sys
 import time
 
-UUID_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
-APP_DATA_DIR = Path(
-    os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    or (Path.home() / ".gemini" / "antigravity")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_DASH_POS = (8, 13, 18, 23)
+
+
+def _is_uuid(s: str) -> bool:
+    if len(s) != 36:
+        return False
+    for idx in _DASH_POS:
+        if s[idx] != "-":
+            return False
+    return all(ch in _HEX_CHARS for i, ch in enumerate(s) if i not in _DASH_POS)
+
+
+APP_DATA_DIR = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or os.path.join(
+    os.path.expanduser("~"), ".gemini", "antigravity"
 )
 DEFAULT_TTL_SEC = 7200.0
 INJECT_MARKER = "[MOBILE-REMOTE-NO-ASK-QUESTION]"
@@ -59,7 +66,9 @@ def _resolve_sidecar_id() -> str:
 
 
 SIDECAR_ID = _resolve_sidecar_id()
-MOBILE_SESSIONS_DIR = APP_DATA_DIR / "sidecar_data" / SIDECAR_ID / "data" / "mobile_sessions"
+MOBILE_SESSIONS_DIR = os.path.join(
+    APP_DATA_DIR, "sidecar_data", SIDECAR_ID, "data", "mobile_sessions"
+)
 
 
 def _emit(obj: dict) -> None:
@@ -67,25 +76,27 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
-def _write_marker_atomic(path: Path, data: dict) -> None:
+def _write_marker_atomic(path: str, data: dict) -> None:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
         pass
 
 
-def _load_active_mobile_session(cid: str, last_user_input: str) -> tuple[bool, dict, Path]:
-    marker_path = MOBILE_SESSIONS_DIR / f"{cid}.json"
+def _load_active_mobile_session(cid: str, last_user_input: str) -> tuple[bool, dict, str]:
+    marker_path = os.path.join(MOBILE_SESSIONS_DIR, f"{cid}.json")
     now = time.time()
     data: dict = {}
     active = False
 
-    if marker_path.is_file():
+    if os.path.isfile(marker_path):
         try:
-            parsed = json.loads(marker_path.read_text(encoding="utf-8"))
+            with open(marker_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
             if isinstance(parsed, dict):
                 data = parsed
         except Exception:
@@ -95,7 +106,7 @@ def _load_active_mobile_session(cid: str, last_user_input: str) -> tuple[bool, d
             active = True
         else:
             try:
-                marker_path.unlink(missing_ok=True)
+                os.unlink(marker_path)
             except OSError:
                 pass
             data = {}
@@ -123,7 +134,7 @@ def main() -> int:
         return 0
 
     cid = str(payload.get("conversationId") or "").strip()
-    if not cid or not UUID_RE.match(cid):
+    if not cid or not _is_uuid(cid):
         _emit({})
         return 0
 

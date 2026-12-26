@@ -9,6 +9,8 @@ Sidecar interfaces (`agentapi` and `product.v1.ConversationService`).
 
 from __future__ import annotations
 
+import copy
+import gzip
 import hmac
 import json
 import mimetypes
@@ -35,7 +37,7 @@ from typing import Any
 # Paths & Runtime Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 HOME_DIR = Path.home()
@@ -117,6 +119,22 @@ _RECENT_SENT: dict[str, dict[str, Any]] = {}
 RECENT_SENT_GRACE_SEC = 18.0
 _TRANSCRIPT_CACHE_LOCK = threading.Lock()
 _TRANSCRIPT_ACTIVITY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_TRANSCRIPT_ITEMS_LOCK = threading.Lock()
+_TRANSCRIPT_ITEMS_CACHE: dict[str, dict[str, Any]] = {}
+_TRANSCRIPT_ITEMS_CACHE_LIMIT = 16
+_PROJECTS_CACHE_LOCK = threading.Lock()
+_PROJECTS_CACHE: dict[str, Any] = {"ts": 0.0, "mtime_ns": -1, "data": {}}
+_PROJECTS_CACHE_TTL_SEC = 5.0
+_COLD_IDLE_CACHE_LOCK = threading.Lock()
+_COLD_IDLE_ACTIVITY_MEMO: dict[str, tuple[str, int, dict[str, Any]]] = {}
+_COLD_IDLE_MEMO_LIMIT = 1000
+_COLD_IDLE_AGE_SEC = 180.0
+_USAGE_SCAN_LOCK = threading.Lock()
+_USAGE_SCAN_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_USAGE_SCAN_CACHE_LIMIT = 512
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_FILE_CACHE: dict[str, tuple[int, int, str, bytes, bytes | None]] = {}
+_STATIC_COMPRESSIBLE_EXTS = {".html", ".js", ".css", ".svg", ".json"}
 _HANDOFF_LOCK = threading.Lock()
 _HANDOFF_JOBS: dict[str, dict[str, Any]] = {}
 _HANDOFF_BY_SOURCE: dict[str, str] = {}
@@ -486,7 +504,8 @@ def _get_transcript_activity(cid: str) -> dict[str, Any]:
 
     with _TRANSCRIPT_CACHE_LOCK:
         if len(_TRANSCRIPT_ACTIVITY_CACHE) > 800:
-            _TRANSCRIPT_ACTIVITY_CACHE.clear()
+            for k in list(_TRANSCRIPT_ACTIVITY_CACHE.keys())[:200]:
+                _TRANSCRIPT_ACTIVITY_CACHE.pop(k, None)
         _TRANSCRIPT_ACTIVITY_CACHE[cid] = (key[0], key[1], res)
     return res
 
@@ -642,19 +661,31 @@ def _mark_conversation_read(
     now = time.time()
     reply_ts = float(activity.get("last_reply_ts") or 0.0)
     reply_step = int(activity.get("last_reply_step") or 0)
-    mod_ts = max(_parse_utc_ts(last_mod_str), reply_ts, now)
+    raw_mod_ts = max(_parse_utc_ts(last_mod_str), reply_ts)
+    mod_ts = max(raw_mod_ts, now)
     eff_reply_ts = max(reply_ts, now)
     with _READ_STATE_LOCK:
         st = _READ_STATE_CACHE or {"baseline_ts": now, "seen": {}, "forced_unread": []}
         seen = st.setdefault("seen", {})
-        prev = seen.get(cid) if isinstance(seen.get(cid), dict) else {}
+        forced_list = st.get("forced_unread") or []
+        prev = seen.get(cid) if isinstance(seen.get(cid), dict) else None
+        if (
+            prev is not None
+            and cid not in forced_list
+            and int(prev.get("step") or 0) >= int(step_count or 0)
+            and int(prev.get("reply_step") or 0) >= reply_step
+            and float(prev.get("ts") or 0.0) >= raw_mod_ts
+            and float(prev.get("reply_ts") or 0.0) >= reply_ts
+        ):
+            return
+        prev_d = prev or {}
         seen[cid] = {
-            "ts": max(mod_ts, float(prev.get("ts") or 0.0)),
-            "step": max(int(step_count or 0), int(prev.get("step") or 0)),
-            "reply_ts": max(eff_reply_ts, float(prev.get("reply_ts") or 0.0)),
-            "reply_step": max(reply_step, int(prev.get("reply_step") or 0)),
+            "ts": max(mod_ts, float(prev_d.get("ts") or 0.0)),
+            "step": max(int(step_count or 0), int(prev_d.get("step") or 0)),
+            "reply_ts": max(eff_reply_ts, float(prev_d.get("reply_ts") or 0.0)),
+            "reply_step": max(reply_step, int(prev_d.get("reply_step") or 0)),
         }
-        fu = [x for x in (st.get("forced_unread") or []) if x != cid]
+        fu = [x for x in forced_list if x != cid]
         st["forced_unread"] = fu
         _READ_STATE_CACHE = st
         try:
@@ -851,7 +882,7 @@ def _get_running_subagent_ids(cid: str) -> list[str]:
         try:
             rows = conn.execute(
                 """
-                SELECT id, status, not_fully_idle, killed
+                SELECT conversation_id, status, not_fully_idle, killed
                 FROM conversation_summaries
                 WHERE parent_conversation_id = ?
                 """,
@@ -1393,9 +1424,20 @@ def open_ro_db() -> sqlite3.Connection:
 
 
 def load_projects_map() -> dict[str, dict[str, Any]]:
-    projects: dict[str, dict[str, Any]] = {}
     if not PROJECTS_DIR.exists():
-        return projects
+        return {}
+    try:
+        dir_mtime_ns = PROJECTS_DIR.stat().st_mtime_ns
+    except OSError:
+        return {}
+    now = time.time()
+    with _PROJECTS_CACHE_LOCK:
+        if (
+            _PROJECTS_CACHE["mtime_ns"] == dir_mtime_ns
+            and (now - _PROJECTS_CACHE["ts"]) < _PROJECTS_CACHE_TTL_SEC
+        ):
+            return dict(_PROJECTS_CACHE["data"])
+    projects: dict[str, dict[str, Any]] = {}
     for p in PROJECTS_DIR.glob("*.json"):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -1409,7 +1451,11 @@ def load_projects_map() -> dict[str, dict[str, Any]]:
             }
         except Exception:
             continue
-    return projects
+    with _PROJECTS_CACHE_LOCK:
+        _PROJECTS_CACHE["ts"] = now
+        _PROJECTS_CACHE["mtime_ns"] = dir_mtime_ns
+        _PROJECTS_CACHE["data"] = projects
+    return dict(projects)
 
 
 def _normalize_status(
@@ -1492,6 +1538,13 @@ def list_projects_and_conversations(
     total_running = 0
     total_unread = 0
     q_lower = query.strip().lower()
+    now_list = time.time()
+    with _NOTIFY_LOCK:
+        _ncfg = _NOTIFY_CONFIG_CACHE or _sanitize_notify_config(None)
+        watched_set = set(_ncfg.get("watched_cids") or [])
+        watched_set.update(k for k, exp in _AUTO_WATCHED.items() if exp > now_list)
+    with _RECENT_SENT_LOCK:
+        recent_sent_snapshot = set(_RECENT_SENT.keys())
 
     for r in rows:
         (
@@ -1527,7 +1580,31 @@ def list_projects_and_conversations(
             ann.get("title") or title or ls_summary or preview or f"会话 {cid[:8]}"
         ).strip()
         sc = sub_counts.get(cid, {"total": 0, "running": 0})
-        activity = _get_transcript_activity(cid)
+        db_last_mod = last_mod or ""
+        db_step = int(step_count or 0)
+        is_cold_idle = (
+            db_status == "CASCADE_RUN_STATUS_IDLE"
+            and not bool(not_fully_idle)
+            and not bool(killed)
+            and sc["running"] == 0
+            and cid not in recent_sent_snapshot
+            and (now_list - _parse_utc_ts(db_last_mod)) > _COLD_IDLE_AGE_SEC
+            and _parse_utc_ts(db_last_mod) > 0.0
+        )
+        activity: dict[str, Any] | None = None
+        if is_cold_idle:
+            with _COLD_IDLE_CACHE_LOCK:
+                memo = _COLD_IDLE_ACTIVITY_MEMO.get(cid)
+                if memo is not None and memo[0] == db_last_mod and memo[1] == db_step:
+                    activity = memo[2]
+        if activity is None:
+            activity = _get_transcript_activity(cid)
+            if is_cold_idle:
+                with _COLD_IDLE_CACHE_LOCK:
+                    if len(_COLD_IDLE_ACTIVITY_MEMO) >= _COLD_IDLE_MEMO_LIMIT and cid not in _COLD_IDLE_ACTIVITY_MEMO:
+                        for k in list(_COLD_IDLE_ACTIVITY_MEMO.keys())[:200]:
+                            _COLD_IDLE_ACTIVITY_MEMO.pop(k, None)
+                    _COLD_IDLE_ACTIVITY_MEMO[cid] = (db_last_mod, db_step, activity)
         # Use live SQLite state directly (1ms) so stale async LS cache never masks finished runs
         eff_status, status_detail = _normalize_status(
             db_status or "",
@@ -1595,7 +1672,7 @@ def list_projects_and_conversations(
                 "waiting_input": bool(activity.get("waiting_input")),
                 "pending_question_preview": str(activity.get("pending_question_preview") or ""),
                 "has_recent_error": bool(activity.get("has_recent_error")),
-                "watched": _is_cid_watched(cid),
+                "watched": cid in watched_set,
                 "unread": is_unread,
                 "source": source or "app",
                 "project_id": pid,
@@ -1755,10 +1832,13 @@ def _format_todos_content(todos: list[dict[str, str]]) -> str:
 def _find_full_record_streamed(
     full_path: Path, step_idx_val: Any, etype_val: str
 ) -> dict[str, Any] | None:
+    step_marker = str(step_idx_val) if isinstance(step_idx_val, int) else ""
     try:
         with full_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if not line.strip():
+                if not line.strip() or etype_val not in line:
+                    continue
+                if step_marker and step_marker not in line:
                     continue
                 try:
                     fo = json.loads(line)
@@ -1836,12 +1916,69 @@ def _parse_transcript_items(
         return [], {"exists": False, "size": 0, "mtime_ns": 0}, empty_stats
 
     st = tpath.stat()
-    raw_lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
     full_path = tpath.with_name("transcript_full.jsonl")
+    try:
+        fst = full_path.stat()
+        full_exists = True
+        full_mtime_ns = fst.st_mtime_ns
+        full_size = fst.st_size
+    except OSError:
+        full_exists = False
+        full_mtime_ns = 0
+        full_size = 0
+
+    with _TRANSCRIPT_ITEMS_LOCK:
+        cached_entry = _TRANSCRIPT_ITEMS_CACHE.get(cid)
+        if cached_entry is not None:
+            if (
+                cached_entry["mtime_ns"] == st.st_mtime_ns
+                and cached_entry["size"] == st.st_size
+                and cached_entry["full_exists"] == full_exists
+                and cached_entry["full_mtime_ns"] == full_mtime_ns
+                and cached_entry["full_size"] == full_size
+            ):
+                return (
+                    [dict(it) for it in cached_entry["items"]],
+                    dict(cached_entry["tmeta"]),
+                    dict(cached_entry["context_stats"]),
+                )
+
+    head_bytes = b""
+    try:
+        with tpath.open("rb") as _hfh:
+            head_bytes = _hfh.read(256)
+    except OSError:
+        return [], {"exists": False, "size": 0, "mtime_ns": 0}, empty_stats
+
+    resumed_from_checkpoint = False
+    base_safe_byte_offset = 0
+    base_safe_line_idx = 0
+    base_safe_items_len = 0
+    base_safe_items_ref: list[dict[str, Any]] | None = None
+    base_safe_scalars: tuple[Any, ...] | None = None
+    if (
+        cached_entry is not None
+        and st.st_size > cached_entry["size"]
+        and cached_entry["safe_byte_offset"] > 0
+        and cached_entry["safe_byte_offset"] <= st.st_size
+        and cached_entry["full_exists"] == full_exists
+        and full_size >= cached_entry["full_size"]
+        and cached_entry["head_len"] > 0
+        and len(head_bytes) >= cached_entry["head_len"]
+        and head_bytes[: cached_entry["head_len"]] == cached_entry["head_sig"]
+    ):
+        resumed_from_checkpoint = True
+        base_safe_byte_offset = cached_entry["safe_byte_offset"]
+        base_safe_line_idx = cached_entry["safe_line_idx"]
+        base_safe_items_len = len(cached_entry["safe_items"])
+        base_safe_items_ref = cached_entry["safe_items"]
+        base_safe_scalars = cached_entry["safe_scalars"]
+
     full_fh: Any = None
     full_next_idx = 0
     full_eof = False
     full_window: dict[int, Any] = {}
+    unhydrated_seen = False
 
     def _close_full_fh() -> None:
         nonlocal full_fh
@@ -1852,31 +1989,32 @@ def _parse_transcript_items(
                 pass
             full_fh = None
 
-    def _fill_full_window(upto_idx: int) -> None:
+    def _fill_full_window(upto_idx: int, min_needed_idx: int = 0) -> None:
         nonlocal full_fh, full_next_idx, full_eof
         if full_eof:
             return
         if full_fh is None:
-            if not full_path.is_file():
+            if not full_exists:
                 full_eof = True
                 return
             try:
-                full_fh = full_path.open("r", encoding="utf-8", errors="replace")
+                full_fh = full_path.open("rb")
             except OSError:
                 full_eof = True
                 return
+            skip_until = max(0, min_needed_idx - 10)
+            while full_next_idx < skip_until:
+                if not full_fh.readline():
+                    full_eof = True
+                    return
+                full_next_idx += 1
         while full_next_idx <= upto_idx:
-            line = full_fh.readline()
-            if not line:
+            raw_line = full_fh.readline()
+            if not raw_line:
                 full_eof = True
                 break
-            fo: Any = None
-            if line.strip():
-                try:
-                    fo = json.loads(line)
-                except Exception:
-                    fo = None
-            full_window[full_next_idx] = fo
+            line_str = raw_line.decode("utf-8", errors="replace")
+            full_window[full_next_idx] = line_str if line_str.strip() else None
             full_next_idx += 1
         cutoff = upto_idx - 10
         if cutoff > 0:
@@ -1884,21 +2022,35 @@ def _parse_transcript_items(
                 del full_window[old_idx]
 
     def _hydrate_full_record(line_idx: int, step_idx_val: int, etype_val: str) -> dict[str, Any] | None:
-        if not full_path.is_file():
+        nonlocal unhydrated_seen
+        if not full_exists:
             return None
         if full_next_idx <= line_idx + 5 and not full_eof:
-            _fill_full_window(line_idx + 5)
+            _fill_full_window(line_idx + 5, min_needed_idx=line_idx)
         candidates = [line_idx] + [
             j for delta in range(1, 6) for j in (line_idx - delta, line_idx + delta)
         ]
         for j in candidates:
-            fo = full_window.get(j)
+            entry = full_window.get(j)
+            if entry is None:
+                continue
+            if isinstance(entry, str):
+                if etype_val not in entry:
+                    continue
+                try:
+                    fo = json.loads(entry)
+                except Exception:
+                    full_window[j] = None
+                    continue
+                full_window[j] = fo if isinstance(fo, dict) else None
+                entry = full_window[j]
             if (
-                isinstance(fo, dict)
-                and fo.get("step_index") == step_idx_val
-                and fo.get("type") == etype_val
+                isinstance(entry, dict)
+                and entry.get("step_index") == step_idx_val
+                and entry.get("type") == etype_val
             ):
-                return fo
+                return entry
+        unhydrated_seen = True
         return None
 
     def _hydrate_full_content(line_idx: int, step_idx_val: int, etype_val: str, fallback: str) -> str:
@@ -1969,173 +2121,286 @@ def _parse_transcript_items(
                     aq["answered"] = True
             break
 
-    items: list[dict[str, Any]] = []
+    if resumed_from_checkpoint and base_safe_items_ref is not None and base_safe_scalars is not None:
+        items: list[dict[str, Any]] = copy.deepcopy(base_safe_items_ref)
+        (
+            last_model,
+            last_in,
+            last_cache,
+            last_out,
+            seg_in,
+            seg_cache,
+            tot_in,
+            tot_cache,
+            tot_out,
+            tot_turns,
+            checkpoint_count,
+            just_compacted,
+            last_checkpoint_at,
+            last_pre_compact_tokens,
+        ) = base_safe_scalars
+        start_line_idx = base_safe_line_idx
+        start_byte_offset = base_safe_byte_offset
+        safe_byte_offset = base_safe_byte_offset
+        safe_line_idx = base_safe_line_idx
+        safe_items_len = base_safe_items_len
+        safe_scalars = base_safe_scalars
+    else:
+        items = []
+        last_model = ""
+        last_in = 0
+        last_cache = 0
+        last_out = 0
+        seg_in = 0
+        seg_cache = 0
+        tot_in = 0
+        tot_cache = 0
+        tot_out = 0
+        tot_turns = 0
+        checkpoint_count = 0
+        just_compacted = False
+        last_checkpoint_at = ""
+        last_pre_compact_tokens = 0
+        start_line_idx = 0
+        start_byte_offset = 0
+        safe_byte_offset = 0
+        safe_line_idx = 0
+        safe_items_len = 0
+        safe_scalars = (
+            last_model,
+            last_in,
+            last_cache,
+            last_out,
+            seg_in,
+            seg_cache,
+            tot_in,
+            tot_cache,
+            tot_out,
+            tot_turns,
+            checkpoint_count,
+            just_compacted,
+            last_checkpoint_at,
+            last_pre_compact_tokens,
+        )
+
     current_assistant: dict[str, Any] | None = None
     pending_single_pair: tuple[int, int, dict[str, Any]] | None = None
 
-    last_model = ""
-    last_in = 0
-    last_cache = 0
-    last_out = 0
-    seg_in = 0
-    seg_cache = 0
-    tot_in = 0
-    tot_cache = 0
-    tot_out = 0
-    tot_turns = 0
-    checkpoint_count = 0
-    just_compacted = False
-    last_checkpoint_at = ""
-    last_pre_compact_tokens = 0
+    def _record_safe_checkpoint(end_offset: int, cur_line_idx: int) -> None:
+        nonlocal safe_byte_offset, safe_line_idx, safe_items_len, safe_scalars
+        if unhydrated_seen:
+            return
+        safe_byte_offset = end_offset
+        safe_line_idx = cur_line_idx + 1
+        safe_items_len = len(items)
+        safe_scalars = (
+            last_model,
+            last_in,
+            last_cache,
+            last_out,
+            seg_in,
+            seg_cache,
+            tot_in,
+            tot_cache,
+            tot_out,
+            tot_turns,
+            checkpoint_count,
+            just_compacted,
+            last_checkpoint_at,
+            last_pre_compact_tokens,
+        )
 
-    for line_idx, line in enumerate(raw_lines):
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
+    with tpath.open("rb") as tfh:
+        if start_byte_offset > 0:
+            tfh.seek(start_byte_offset)
+        cur_offset = start_byte_offset
+        line_idx = start_line_idx - 1
+        while True:
+            raw_b = tfh.readline()
+            if not raw_b:
+                break
+            line_idx += 1
+            cur_offset += len(raw_b)
+            line_end_offset = cur_offset
+            line = raw_b.decode("utf-8", errors="replace")
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
 
-        etype = obj.get("type", "")
-        if pending_single_pair is not None and (
-            line_idx != pending_single_pair[0] + 1 or etype != "GENERIC"
-        ):
-            pending_single_pair = None
-        step_idx = obj.get("step_index", 0)
-        created_at = obj.get("created_at", "")
-        content = obj.get("content") or ""
-        if not isinstance(content, str):
-            content = str(content)
-        trunc_fields = obj.get("truncated_fields") or []
-        if etype in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE") and (
-            "content" in trunc_fields or "<truncated " in content
-        ):
-            if etype != "SYSTEM_MESSAGE" or "[手机远程" in content:
-                content = _hydrate_full_content(line_idx, step_idx, etype, content)
-
-        if etype == "USER_INPUT":
-            _close_all_open_ask_questions()
-            current_assistant = None
-            media = obj.get("media") or []
-            items.append(
-                {
-                    "kind": "user",
-                    "step_index": step_idx,
-                    "content": _clean_user_content(content),
-                    "created_at": created_at,
-                    "source": obj.get("source") or "",
-                    "media_count": len(media) if isinstance(media, list) else 0,
-                }
-            )
-        elif etype == "PLANNER_RESPONSE":
-            _close_all_open_ask_questions()
-            inp = int(obj.get("input_tokens") or 0)
-            cr = int(obj.get("cache_read_tokens") or 0)
-            out_tok = int(obj.get("output_tokens") or 0)
-            model_name = obj.get("model") or ""
-            if model_name:
-                last_model = model_name
-            if inp + cr > 0:
-                last_in = inp
-                last_cache = cr
-                last_out = out_tok
-                seg_in += inp
-                seg_cache += cr
-                tot_in += inp
-                tot_cache += cr
-                tot_out += out_tok
-                tot_turns += 1
-                just_compacted = False
-            elif out_tok > 0:
-                tot_out += out_tok
-
-            tcalls_raw = obj.get("tool_calls") or []
-            if any(
-                isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tcalls_raw
+            etype = obj.get("type", "")
+            if pending_single_pair is not None and (
+                line_idx != pending_single_pair[0] + 1 or etype != "GENERIC"
             ):
-                needs_full_tc = "tool_calls" in trunc_fields or any(
-                    "<truncated " in str(_ask_question_raw(tc) or "")
-                    for tc in tcalls_raw
-                    if isinstance(tc, dict) and tc.get("name") == "ask_question"
-                )
-                if needs_full_tc:
-                    full_obj = _hydrate_full_record(line_idx, step_idx, etype)
-                    if full_obj and isinstance(full_obj.get("tool_calls"), list):
-                        tcalls_raw = full_obj["tool_calls"]
+                pending_single_pair = None
+            step_idx = obj.get("step_index", 0)
+            created_at = obj.get("created_at", "")
+            content = obj.get("content") or ""
+            if not isinstance(content, str):
+                content = str(content)
+            trunc_fields = obj.get("truncated_fields") or []
+            if etype in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE") and (
+                "content" in trunc_fields or "<truncated " in content
+            ):
+                if etype != "SYSTEM_MESSAGE" or "[手机远程" in content:
+                    content = _hydrate_full_content(line_idx, step_idx, etype, content)
 
-            # AGY transcript has no call_id; a single call followed by one
-            # immediate GENERIC result is unambiguous. Parallel calls may
-            # complete out of declaration order, so leave them unpaired and
-            # rely on step_index ordering instead of guessing.
-            tcalls = []
-            ask_q_blocks: list[dict[str, Any]] = []
-            for call_idx, tc in enumerate(tcalls_raw):
-                if isinstance(tc, dict):
-                    tc_name = tc.get("name", "tool")
-                    if tc_name == "ask_question":
-                        parsed_qs = _parse_ask_questions_raw(_ask_question_raw(tc))
-                        if parsed_qs:
-                            ask_q_blocks.append(
+            if etype == "USER_INPUT":
+                _close_all_open_ask_questions()
+                current_assistant = None
+                media = obj.get("media") or []
+                items.append(
+                    {
+                        "kind": "user",
+                        "step_index": step_idx,
+                        "content": _clean_user_content(content),
+                        "created_at": created_at,
+                        "source": obj.get("source") or "",
+                        "media_count": len(media) if isinstance(media, list) else 0,
+                    }
+                )
+                _record_safe_checkpoint(line_end_offset, line_idx)
+            elif etype == "PLANNER_RESPONSE":
+                _close_all_open_ask_questions()
+                inp = int(obj.get("input_tokens") or 0)
+                cr = int(obj.get("cache_read_tokens") or 0)
+                out_tok = int(obj.get("output_tokens") or 0)
+                model_name = obj.get("model") or ""
+                if model_name:
+                    last_model = model_name
+                if inp + cr > 0:
+                    last_in = inp
+                    last_cache = cr
+                    last_out = out_tok
+                    seg_in += inp
+                    seg_cache += cr
+                    tot_in += inp
+                    tot_cache += cr
+                    tot_out += out_tok
+                    tot_turns += 1
+                    just_compacted = False
+                elif out_tok > 0:
+                    tot_out += out_tok
+
+                tcalls_raw = obj.get("tool_calls") or []
+                if any(
+                    isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tcalls_raw
+                ):
+                    needs_full_tc = "tool_calls" in trunc_fields or any(
+                        "<truncated " in str(_ask_question_raw(tc) or "")
+                        for tc in tcalls_raw
+                        if isinstance(tc, dict) and tc.get("name") == "ask_question"
+                    )
+                    if needs_full_tc:
+                        full_obj = _hydrate_full_record(line_idx, step_idx, etype)
+                        if full_obj and isinstance(full_obj.get("tool_calls"), list):
+                            tcalls_raw = full_obj["tool_calls"]
+
+                # AGY transcript has no call_id; a single call followed by one
+                # immediate GENERIC result is unambiguous. Parallel calls may
+                # complete out of declaration order, so leave them unpaired and
+                # rely on step_index ordering instead of guessing.
+                tcalls = []
+                ask_q_blocks: list[dict[str, Any]] = []
+                for call_idx, tc in enumerate(tcalls_raw):
+                    if isinstance(tc, dict):
+                        tc_name = tc.get("name", "tool")
+                        if tc_name == "ask_question":
+                            parsed_qs = _parse_ask_questions_raw(_ask_question_raw(tc))
+                            if parsed_qs:
+                                ask_q_blocks.append(
+                                    {
+                                        "step_index": step_idx,
+                                        "questions": parsed_qs,
+                                        "answered": False,
+                                        "answer_text": "",
+                                    }
+                                )
+                            tcalls.append(
                                 {
+                                    "name": tc_name,
+                                    "args": f"({len(parsed_qs)} 个提问，见下方卡片)" if parsed_qs else "",
                                     "step_index": step_idx,
-                                    "questions": parsed_qs,
-                                    "answered": False,
-                                    "answer_text": "",
                                 }
                             )
-                        tcalls.append(
-                            {
-                                "name": tc_name,
-                                "args": f"({len(parsed_qs)} 个提问，见下方卡片)" if parsed_qs else "",
-                                "step_index": step_idx,
-                            }
+                            continue
+                        args_text = _tool_args_text(tc.get("args"))
+                        call_entry: dict[str, Any] = {
+                            "name": tc_name,
+                            "args": _truncate(args_text, 500),
+                            "step_index": step_idx,
+                        }
+                        if (len(args_text) > 500 or _TOOL_TRUNC_MARKER_RE.search(args_text)
+                                or ("tool_calls" in trunc_fields and len(tcalls_raw) == 1)):
+                            args_ref = _make_tool_ref(line_idx, step_idx, "args", call_idx)
+                            if args_ref:
+                                call_entry["args_ref"] = args_ref
+                        tcalls.append(call_entry)
+
+                thinking = _truncate(obj.get("thinking") or "", 4000)
+                has_visible_text = bool(content.strip())
+                todo_items = _todo_items_for_turn(tcalls_raw, line_idx, step_idx, created_at)
+
+                # Merge consecutive silent tool-only assistant turns into one card
+                if (
+                    not has_visible_text
+                    and not ask_q_blocks
+                    and current_assistant is not None
+                    and not current_assistant["content"].strip()
+                    and not current_assistant.get("ask_questions")
+                ):
+                    if thinking:
+                        current_assistant["thinking"] = _truncate(
+                            (current_assistant["thinking"] + "\n\n---\n\n" + thinking).strip(),
+                            6000,
                         )
-                        continue
-                    args_text = _tool_args_text(tc.get("args"))
-                    call_entry: dict[str, Any] = {
-                        "name": tc_name,
-                        "args": _truncate(args_text, 500),
-                        "step_index": step_idx,
-                    }
-                    if (len(args_text) > 500 or _TOOL_TRUNC_MARKER_RE.search(args_text)
-                            or ("tool_calls" in trunc_fields and len(tcalls_raw) == 1)):
-                        args_ref = _make_tool_ref(line_idx, step_idx, "args", call_idx)
-                        if args_ref:
-                            call_entry["args_ref"] = args_ref
-                    tcalls.append(call_entry)
+                    current_assistant["tool_calls"].extend(tcalls)
+                    current_assistant["step_index"] = step_idx
+                    current_assistant["created_at"] = created_at or current_assistant["created_at"]
+                    if model_name:
+                        current_assistant["model"] = model_name
+                    if inp + cr > 0:
+                        current_assistant["input_tokens"] = inp
+                        current_assistant["cache_read_tokens"] = cr
+                        current_assistant["context_tokens"] = inp + cr
+                    if out_tok > 0:
+                        current_assistant["output_tokens"] = (
+                            current_assistant.get("output_tokens") or 0
+                        ) + out_tok
+                    if todo_items:
+                        items.extend(todo_items)
+                    if (
+                        len(tcalls_raw) == 1
+                        and isinstance(step_idx, int)
+                        and len(tcalls) == 1
+                        and isinstance(tcalls_raw[0], dict)
+                        and tcalls_raw[0].get("name") != "ask_question"
+                    ):
+                        pending_single_pair = (line_idx, step_idx, tcalls[0])
+                    continue
 
-            thinking = _truncate(obj.get("thinking") or "", 4000)
-            has_visible_text = bool(content.strip())
-            todo_items = _todo_items_for_turn(tcalls_raw, line_idx, step_idx, created_at)
-
-            # Merge consecutive silent tool-only assistant turns into one card
-            if (
-                not has_visible_text
-                and not ask_q_blocks
-                and current_assistant is not None
-                and not current_assistant["content"].strip()
-                and not current_assistant.get("ask_questions")
-            ):
-                if thinking:
-                    current_assistant["thinking"] = _truncate(
-                        (current_assistant["thinking"] + "\n\n---\n\n" + thinking).strip(),
-                        6000,
-                    )
-                current_assistant["tool_calls"].extend(tcalls)
-                current_assistant["step_index"] = step_idx
-                current_assistant["created_at"] = created_at or current_assistant["created_at"]
-                if model_name:
-                    current_assistant["model"] = model_name
-                if inp + cr > 0:
-                    current_assistant["input_tokens"] = inp
-                    current_assistant["cache_read_tokens"] = cr
-                    current_assistant["context_tokens"] = inp + cr
-                if out_tok > 0:
-                    current_assistant["output_tokens"] = (
-                        current_assistant.get("output_tokens") or 0
-                    ) + out_tok
+                node = {
+                    "kind": "assistant",
+                    "step_index": step_idx,
+                    "content": content,
+                    "thinking": thinking,
+                    "tool_calls": tcalls,
+                    "tool_results": [],
+                    "ask_questions": ask_q_blocks,
+                    "model": model_name,
+                    "input_tokens": inp,
+                    "cache_read_tokens": cr,
+                    "context_tokens": inp + cr,
+                    "output_tokens": out_tok,
+                    "created_at": created_at,
+                    "status": obj.get("status") or "",
+                }
+                items.append(node)
+                current_assistant = node
                 if todo_items:
                     items.extend(todo_items)
                 if (
@@ -2146,171 +2411,145 @@ def _parse_transcript_items(
                     and tcalls_raw[0].get("name") != "ask_question"
                 ):
                     pending_single_pair = (line_idx, step_idx, tcalls[0])
-                continue
 
-            node = {
-                "kind": "assistant",
-                "step_index": step_idx,
-                "content": content,
-                "thinking": thinking,
-                "tool_calls": tcalls,
-                "tool_results": [],
-                "ask_questions": ask_q_blocks,
-                "model": model_name,
-                "input_tokens": inp,
-                "cache_read_tokens": cr,
-                "context_tokens": inp + cr,
-                "output_tokens": out_tok,
-                "created_at": created_at,
-                "status": obj.get("status") or "",
-            }
-            items.append(node)
-            current_assistant = node
-            if todo_items:
-                items.extend(todo_items)
-            if (
-                len(tcalls_raw) == 1
-                and isinstance(step_idx, int)
-                and len(tcalls) == 1
-                and isinstance(tcalls_raw[0], dict)
-                and tcalls_raw[0].get("name") != "ask_question"
-            ):
-                pending_single_pair = (line_idx, step_idx, tcalls[0])
-
-        elif etype == "GENERIC":
-            err = obj.get("error") or ""
-            if current_assistant is not None and any(
-                not aq.get("answered") for aq in (current_assistant.get("ask_questions") or [])
-            ):
-                err_str = str(err) if err else ""
-                is_intercepted = (ASK_DENY_MARKER in content) or (ASK_DENY_MARKER in err_str)
-                # A parallel GENERIC has no call ID. Only an explicit denial
-                # identifies the question; never copy a sibling tool's response.
-                if is_intercepted:
-                    _close_open_ask_questions(intercepted=True)
-                elif len(current_assistant["tool_calls"]) == 1:
-                    _close_open_ask_questions(
-                        _extract_ask_answer(content) or _truncate(err_str, 800)
+            elif etype == "GENERIC":
+                err = obj.get("error") or ""
+                if current_assistant is not None and any(
+                    not aq.get("answered") for aq in (current_assistant.get("ask_questions") or [])
+                ):
+                    err_str = str(err) if err else ""
+                    is_intercepted = (ASK_DENY_MARKER in content) or (ASK_DENY_MARKER in err_str)
+                    # A parallel GENERIC has no call ID. Only an explicit denial
+                    # identifies the question; never copy a sibling tool's response.
+                    if is_intercepted:
+                        _close_open_ask_questions(intercepted=True)
+                    elif len(current_assistant["tool_calls"]) == 1:
+                        _close_open_ask_questions(
+                            _extract_ask_answer(content) or _truncate(err_str, 800)
+                        )
+                summary_text = _truncate(content, 1600)
+                err_raw = str(err) if err else ""
+                if current_assistant is not None:
+                    if summary_text or err or "content" in trunc_fields or "error" in trunc_fields:
+                        result_entry: dict[str, Any] = {
+                            "step_index": step_idx,
+                            "content": summary_text,
+                            "error": _truncate(err_raw, 800) if err_raw else "",
+                            "status": obj.get("status") or "",
+                        }
+                        if (
+                            pending_single_pair is not None
+                            and pending_single_pair[0] + 1 == line_idx
+                            and pending_single_pair[1] + 1 == step_idx
+                        ):
+                            pair_id = f"agy:{pending_single_pair[0]}:0"
+                            pending_single_pair[2]["pair_id"] = pair_id
+                            result_entry["pair_id"] = pair_id
+                        if len(content) > 1600 or "content" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(content):
+                            content_ref = _make_tool_ref(line_idx, step_idx, "content")
+                            if content_ref:
+                                result_entry["content_ref"] = content_ref
+                        if len(err_raw) > 800 or "error" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(err_raw):
+                            error_ref = _make_tool_ref(line_idx, step_idx, "error")
+                            if error_ref:
+                                result_entry["error_ref"] = error_ref
+                        current_assistant["tool_results"].append(result_entry)
+                    pending_single_pair = None
+                elif err:
+                    items.append(
+                        {
+                            "kind": "error",
+                            "step_index": step_idx,
+                            "content": _truncate(str(err), 1200),
+                            "created_at": created_at,
+                        }
                     )
-            summary_text = _truncate(content, 1600)
-            err_raw = str(err) if err else ""
-            if current_assistant is not None:
-                if summary_text or err or "content" in trunc_fields or "error" in trunc_fields:
-                    result_entry: dict[str, Any] = {
-                        "step_index": step_idx,
-                        "content": summary_text,
-                        "error": _truncate(err_raw, 800) if err_raw else "",
-                        "status": obj.get("status") or "",
-                    }
-                    if (
-                        pending_single_pair is not None
-                        and pending_single_pair[0] + 1 == line_idx
-                        and pending_single_pair[1] + 1 == step_idx
-                    ):
-                        pair_id = f"agy:{pending_single_pair[0]}:0"
-                        pending_single_pair[2]["pair_id"] = pair_id
-                        result_entry["pair_id"] = pair_id
-                    if len(content) > 1600 or "content" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(content):
-                        content_ref = _make_tool_ref(line_idx, step_idx, "content")
-                        if content_ref:
-                            result_entry["content_ref"] = content_ref
-                    if len(err_raw) > 800 or "error" in trunc_fields or _TOOL_TRUNC_MARKER_RE.search(err_raw):
-                        error_ref = _make_tool_ref(line_idx, step_idx, "error")
-                        if error_ref:
-                            result_entry["error_ref"] = error_ref
-                    current_assistant["tool_results"].append(result_entry)
-                pending_single_pair = None
-            elif err:
+
+            elif etype == "ERROR_MESSAGE":
+                _close_all_open_ask_questions()
+                current_assistant = None
+                err = obj.get("error") or content or "执行出错"
                 items.append(
                     {
                         "kind": "error",
                         "step_index": step_idx,
-                        "content": _truncate(str(err), 1200),
+                        "content": _truncate(str(err), 2000),
                         "created_at": created_at,
                     }
                 )
+                _record_safe_checkpoint(line_end_offset, line_idx)
 
-        elif etype == "ERROR_MESSAGE":
-            _close_all_open_ask_questions()
-            current_assistant = None
-            err = obj.get("error") or content or "执行出错"
-            items.append(
-                {
-                    "kind": "error",
-                    "step_index": step_idx,
-                    "content": _truncate(str(err), 2000),
-                    "created_at": created_at,
-                }
-            )
-
-        elif etype == "CHECKPOINT":
-            _close_all_open_ask_questions()
-            current_assistant = None
-            checkpoint_count += 1
-            just_compacted = True
-            last_checkpoint_at = created_at
-            cp_in = int(obj.get("input_tokens") or 0)
-            cp_cr = int(obj.get("cache_read_tokens") or 0)
-            if cp_in + cp_cr > 0:
-                last_pre_compact_tokens = cp_in + cp_cr
-            seg_in = 0
-            seg_cache = 0
-            items.append(
-                {
-                    "kind": "checkpoint",
-                    "step_index": step_idx,
-                    "content": _truncate(content, 2000),
-                    "created_at": created_at,
-                }
-            )
-
-        elif etype == "SYSTEM_MESSAGE":
-            board_msg, is_handoff_trigger = _extract_board_sent_message(content)
-            if is_handoff_trigger:
+            elif etype == "CHECKPOINT":
                 _close_all_open_ask_questions()
                 current_assistant = None
+                checkpoint_count += 1
+                just_compacted = True
+                last_checkpoint_at = created_at
+                cp_in = int(obj.get("input_tokens") or 0)
+                cp_cr = int(obj.get("cache_read_tokens") or 0)
+                if cp_in + cp_cr > 0:
+                    last_pre_compact_tokens = cp_in + cp_cr
+                seg_in = 0
+                seg_cache = 0
                 items.append(
                     {
                         "kind": "checkpoint",
-                        "subtype": "handoff",
                         "step_index": step_idx,
-                        "content": "已发起一键接力（生成交接摘要）",
+                        "content": _truncate(content, 2000),
                         "created_at": created_at,
                     }
                 )
-                continue
-            if board_msg is not None:
-                _close_all_open_ask_questions()
-                current_assistant = None
-                items.append(
-                    {
-                        "kind": "user",
-                        "step_index": step_idx,
-                        "content": board_msg,
-                        "created_at": created_at,
-                        "source": "mobile_board",
-                        "media_count": 0,
-                    }
-                )
-                continue
-            # Filter out repetitive internal hooks/reminders; keep real async messages
-            low = content.lower()
-            if (
-                "reminder: work efficiently" in low
-                or "[进度轻推]" in content
-                or "[agy-fast startup snapshot]" in content
-                or "[context-mode active]" in content
-            ):
-                continue
-            if content.strip():
-                items.append(
-                    {
-                        "kind": "system",
-                        "step_index": step_idx,
-                        "content": _truncate(content, 1600),
-                        "created_at": created_at,
-                    }
-                )
+                _record_safe_checkpoint(line_end_offset, line_idx)
+
+            elif etype == "SYSTEM_MESSAGE":
+                board_msg, is_handoff_trigger = _extract_board_sent_message(content)
+                if is_handoff_trigger:
+                    _close_all_open_ask_questions()
+                    current_assistant = None
+                    items.append(
+                        {
+                            "kind": "checkpoint",
+                            "subtype": "handoff",
+                            "step_index": step_idx,
+                            "content": "已发起一键接力（生成交接摘要）",
+                            "created_at": created_at,
+                        }
+                    )
+                    _record_safe_checkpoint(line_end_offset, line_idx)
+                    continue
+                if board_msg is not None:
+                    _close_all_open_ask_questions()
+                    current_assistant = None
+                    items.append(
+                        {
+                            "kind": "user",
+                            "step_index": step_idx,
+                            "content": board_msg,
+                            "created_at": created_at,
+                            "source": "mobile_board",
+                            "media_count": 0,
+                        }
+                    )
+                    _record_safe_checkpoint(line_end_offset, line_idx)
+                    continue
+                # Filter out repetitive internal hooks/reminders; keep real async messages
+                low = content.lower()
+                if (
+                    "reminder: work efficiently" in low
+                    or "[进度轻推]" in content
+                    or "[agy-fast startup snapshot]" in content
+                    or "[context-mode active]" in content
+                ):
+                    continue
+                if content.strip():
+                    items.append(
+                        {
+                            "kind": "system",
+                            "step_index": step_idx,
+                            "content": _truncate(content, 1600),
+                            "created_at": created_at,
+                        }
+                    )
 
     _close_full_fh()
 
@@ -2352,10 +2591,51 @@ def _parse_transcript_items(
         "last_pre_compact_tokens": last_pre_compact_tokens,
     }
 
+    tmeta = {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    if safe_items_len > 0:
+        if resumed_from_checkpoint and base_safe_items_ref is not None and safe_items_len == base_safe_items_len:
+            safe_items_snapshot = base_safe_items_ref
+        else:
+            safe_items_snapshot = copy.deepcopy(items[:safe_items_len])
+    else:
+        safe_items_snapshot = []
+
+    new_cache_entry = {
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "full_exists": full_exists,
+        "full_mtime_ns": full_mtime_ns,
+        "full_size": full_size,
+        "head_sig": head_bytes,
+        "head_len": len(head_bytes),
+        "safe_byte_offset": safe_byte_offset,
+        "safe_line_idx": safe_line_idx,
+        "safe_items": safe_items_snapshot,
+        "safe_scalars": safe_scalars,
+        "items": items,
+        "tmeta": tmeta,
+        "context_stats": context_stats,
+    }
+    with _TRANSCRIPT_ITEMS_LOCK:
+        existing_entry = _TRANSCRIPT_ITEMS_CACHE.get(cid)
+        if (
+            existing_entry is None
+            or existing_entry is cached_entry
+            or st.st_mtime_ns > existing_entry["mtime_ns"]
+            or (
+                st.st_mtime_ns == existing_entry["mtime_ns"]
+                and st.st_size >= existing_entry["size"]
+            )
+        ):
+            if cid not in _TRANSCRIPT_ITEMS_CACHE and len(_TRANSCRIPT_ITEMS_CACHE) >= _TRANSCRIPT_ITEMS_CACHE_LIMIT:
+                oldest_cid = next(iter(_TRANSCRIPT_ITEMS_CACHE))
+                _TRANSCRIPT_ITEMS_CACHE.pop(oldest_cid, None)
+            _TRANSCRIPT_ITEMS_CACHE[cid] = new_cache_entry
+
     return (
-        items,
-        {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns},
-        context_stats,
+        [dict(it) for it in items],
+        dict(tmeta),
+        dict(context_stats),
     )
 
 
@@ -2547,16 +2827,22 @@ def get_conversation_detail(
                 }
             )
 
-    ls_data, _ = call_conversation_service(
-        "GetConversation", {"conversationId": cid}, timeout=2.0
-    )
-    ls_conv = (
-        (ls_data or {}).get("conversation")
-        or (ls_data if isinstance(ls_data, dict) and ls_data.get("id") else {})
-    )
+    ls_map = fetch_ls_annotations_map(include_archived=True)
+    ls_entry = ls_map.get(cid)
+    ls_conv: dict[str, Any] = ls_entry if isinstance(ls_entry, dict) else {}
+    if row is None and not ls_conv:
+        ls_data, _ = call_conversation_service(
+            "GetConversation", {"conversationId": cid}, timeout=2.0
+        )
+        ls_conv = (
+            (ls_data or {}).get("conversation")
+            or (ls_data if isinstance(ls_data, dict) and ls_data.get("id") else {})
+        )
+        if ls_conv:
+            _patch_ls_annotations_cache(
+                cid, ls_conv.get("annotations") or {}, replace=True, trigger_refresh=False
+            )
     ann = ls_conv.get("annotations") or {}
-    if ls_conv:
-        _patch_ls_annotations_cache(cid, ann, replace=True, trigger_refresh=False)
     ls_state_obj = ls_conv.get("state") or {}
     ls_meta_obj = ls_conv.get("metadata") or {}
 
@@ -2591,9 +2877,14 @@ def get_conversation_detail(
     last_mod_eff = ls_state_obj.get("updateTime") or (row[4] if row else "") or ""
     last_reply_time = activity["last_reply_at"] or activity["last_event_at"] or last_mod_eff
     eff_step_count = max((row[3] if row else 0) or 0, int(activity["last_step"] or 0))
-    if mark_read:
+    pre_rstate = _load_read_state()
+    if mark_read and not (
+        eff_status == "running" and cid not in pre_rstate["forced_unread"]
+    ):
         _mark_conversation_read(cid, last_mod_eff, eff_step_count, activity=activity)
-    rstate = _load_read_state()
+        rstate = _load_read_state()
+    else:
+        rstate = pre_rstate
     is_unread = _is_conv_unread(
         cid,
         eff_status,
@@ -2665,6 +2956,23 @@ def get_conversation_detail(
 def _scan_transcript_usage(cid: str) -> dict[str, Any]:
     """Lightweight read-only scan of PLANNER_RESPONSE token usage in transcript.jsonl."""
     tpath = _transcript_path(cid)
+    try:
+        st = tpath.stat()
+    except OSError:
+        return {
+            "turns": 0,
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "models": [],
+            "by_model": {},
+            "last_context_tokens": 0,
+        }
+    with _USAGE_SCAN_LOCK:
+        cached = _USAGE_SCAN_CACHE.get(cid)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return copy.deepcopy(cached[2])
+
     by_model: dict[str, dict[str, int]] = {}
     models: list[str] = []
     tot_turns = 0
@@ -2672,45 +2980,44 @@ def _scan_transcript_usage(cid: str) -> dict[str, Any]:
     tot_cr = 0
     tot_out = 0
     last_context_tokens = 0
-    if tpath.is_file():
-        try:
-            with tpath.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "PLANNER_RESPONSE" not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
-                        continue
-                    inp = int(obj.get("input_tokens") or 0)
-                    cr = int(obj.get("cache_read_tokens") or 0)
-                    out_tok = int(obj.get("output_tokens") or 0)
-                    if inp + cr + out_tok <= 0:
-                        continue
-                    model = str(obj.get("model") or "").strip() or "unknown"
-                    if model not in by_model:
-                        by_model[model] = {
-                            "turns": 0,
-                            "input_tokens": 0,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 0,
-                        }
-                        models.append(model)
-                    entry = by_model[model]
-                    entry["turns"] += 1
-                    entry["input_tokens"] += inp
-                    entry["cache_read_tokens"] += cr
-                    entry["output_tokens"] += out_tok
-                    tot_turns += 1
-                    tot_in += inp
-                    tot_cr += cr
-                    tot_out += out_tok
-                    last_context_tokens = inp + cr
-        except OSError:
-            pass
-    return {
+    try:
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "PLANNER_RESPONSE" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                    continue
+                inp = int(obj.get("input_tokens") or 0)
+                cr = int(obj.get("cache_read_tokens") or 0)
+                out_tok = int(obj.get("output_tokens") or 0)
+                if inp + cr + out_tok <= 0:
+                    continue
+                model = str(obj.get("model") or "").strip() or "unknown"
+                if model not in by_model:
+                    by_model[model] = {
+                        "turns": 0,
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                    }
+                    models.append(model)
+                entry = by_model[model]
+                entry["turns"] += 1
+                entry["input_tokens"] += inp
+                entry["cache_read_tokens"] += cr
+                entry["output_tokens"] += out_tok
+                tot_turns += 1
+                tot_in += inp
+                tot_cr += cr
+                tot_out += out_tok
+                last_context_tokens = inp + cr
+    except OSError:
+        pass
+    result = {
         "turns": tot_turns,
         "input_tokens": tot_in,
         "cache_read_tokens": tot_cr,
@@ -2719,6 +3026,12 @@ def _scan_transcript_usage(cid: str) -> dict[str, Any]:
         "by_model": by_model,
         "last_context_tokens": last_context_tokens,
     }
+    with _USAGE_SCAN_LOCK:
+        if cid not in _USAGE_SCAN_CACHE and len(_USAGE_SCAN_CACHE) >= _USAGE_SCAN_CACHE_LIMIT:
+            oldest = next(iter(_USAGE_SCAN_CACHE))
+            _USAGE_SCAN_CACHE.pop(oldest, None)
+        _USAGE_SCAN_CACHE[cid] = (st.st_mtime_ns, st.st_size, result)
+    return copy.deepcopy(result)
 
 
 def _build_usage_bucket(
@@ -3015,6 +3328,7 @@ def _is_conversation_idle_now(cid: str) -> bool:
     not_fully_idle = 0
     killed = 0
     has_running_sub = False
+    found_in_db = False
     if DB_PATH.exists():
         try:
             con = open_ro_db()
@@ -3024,6 +3338,7 @@ def _is_conversation_idle_now(cid: str) -> bool:
                 (cid,),
             ).fetchone()
             if r:
+                found_in_db = True
                 db_status, not_fully_idle, killed = r[0] or "", r[1] or 0, r[2] or 0
             sr = cur.execute(
                 "SELECT COUNT(1) FROM conversation_summaries WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR (not_fully_idle != 0 AND killed = 0))",
@@ -3033,6 +3348,13 @@ def _is_conversation_idle_now(cid: str) -> bool:
             con.close()
         except Exception:
             pass
+    if (
+        found_in_db
+        and db_status == "CASCADE_RUN_STATUS_IDLE"
+        and not bool(not_fully_idle)
+        and not has_running_sub
+    ):
+        return True
     ls_data, _ = call_conversation_service("GetConversation", {"conversationId": cid}, timeout=2.0)
     ls_conv = (
         (ls_data or {}).get("conversation")
@@ -3075,6 +3397,11 @@ def _run_handoff_job(job_id: str) -> None:
 
     try:
         base_lines, base_step = _read_transcript_baseline(source_cid)
+        tpath = BRAIN_DIR / source_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            base_byte_offset = tpath.stat().st_size if tpath.exists() else 0
+        except OSError:
+            base_byte_offset = 0
         summary_req = (
             f"{HANDOFF_TRIGGER_PREFIX} 请停止其他操作、不要调用任何工具，仅基于当前会话已有记忆，"
             "用中文输出一份高密度交接摘要供新会话无缝接力。\n"
@@ -3099,7 +3426,6 @@ def _run_handoff_job(job_id: str) -> None:
             return
 
         # Phase 1: Wait for source conversation to emit summary and become idle
-        tpath = BRAIN_DIR / source_cid / ".system_generated" / "logs" / "transcript.jsonl"
         deadline = time.time() + 120.0
         time.sleep(1.5)
 
@@ -3111,18 +3437,24 @@ def _run_handoff_job(job_id: str) -> None:
             new_planners: list[str] = []
             has_done_marked = False
             if tpath.exists():
-                lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                for idx, ln in enumerate(lines):
-                    if idx < base_lines:
-                        continue
+                try:
+                    with tpath.open("rb") as _fh:
+                        cur_size = os.fstat(_fh.fileno()).st_size
+                        if cur_size < base_byte_offset:
+                            base_byte_offset = 0
+                        _fh.seek(base_byte_offset)
+                        tail_bytes = _fh.read()
+                except OSError:
+                    tail_bytes = b""
+                lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
+                for ln in lines:
                     if not ln.strip():
                         continue
                     try:
                         obj = json.loads(ln)
                     except Exception:
                         continue
-                    step_idx = int(obj.get("step_index") or 0)
-                    if step_idx <= base_step and idx < base_lines:
+                    if not isinstance(obj, dict):
                         continue
                     saw_activity = True
                     etype = obj.get("type")
@@ -4028,8 +4360,15 @@ class BoardHandler(BaseHTTPRequestHandler):
         if self.command in ("POST", "PATCH", "PUT"):
             self._drain_request_body()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = len(body) >= 1024 and "gzip" in accept_enc
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -4131,14 +4470,63 @@ class BoardHandler(BaseHTTPRequestHandler):
         else:
             mime = mime or "application/octet-stream"
 
-        data = target.read_bytes()
+        cache_control = (
+            "no-cache"
+            if target.suffix in (".html", ".js", ".css")
+            else "public, max-age=3600"
+        )
+        try:
+            st = target.stat()
+        except OSError:
+            self._send_json(404, {"error": "Not found"})
+            return
+        cache_key = str(target)
+        compressible = target.suffix in _STATIC_COMPRESSIBLE_EXTS
+        with _STATIC_CACHE_LOCK:
+            cached = _STATIC_FILE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            etag, raw_data, gzip_data = cached[2], cached[3], cached[4]
+        else:
+            raw_data = target.read_bytes()
+            etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            gzip_data = gzip.compress(raw_data, compresslevel=6) if compressible else None
+            with _STATIC_CACHE_LOCK:
+                _STATIC_FILE_CACHE[cache_key] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    etag,
+                    raw_data,
+                    gzip_data,
+                )
+
+        inm = self.headers.get("If-None-Match") or ""
+        if inm:
+            tags = [t.strip() for t in inm.split(",") if t.strip()]
+            if etag in tags or "*" in tags:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                if compressible:
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = gzip_data is not None and "gzip" in accept_enc
+        body = gzip_data if use_gzip else raw_data
         self.send_response(200)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache" if target.suffix in (".html", ".js", ".css") else "public, max-age=3600")
+        self.send_header("ETag", etag)
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def _handle_sse(self, query: dict[str, list[str]]) -> None:
         cid = (query.get("conversation_id") or [""])[0].strip()
@@ -4254,6 +4642,19 @@ class BoardHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    @staticmethod
+    def _parse_sse_heartbeat(raw_val: str) -> float:
+        s = (raw_val or "").strip()
+        if not s:
+            return 15.0
+        try:
+            v = float(s)
+        except ValueError:
+            return 15.0
+        if v != v:  # NaN guard
+            return 15.0
+        return max(15.0, min(60.0, v))
+
     def _handle_notification_sse(self, query: dict[str, list[str]]) -> None:
         raw_since = (query.get("since") or ["0"])[0].strip()
         try:
@@ -4261,6 +4662,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         except ValueError:
             last_sent_id = 0
         scope_param = (query.get("scope") or [""])[0].strip().lower()
+        heartbeat_sec = self._parse_sse_heartbeat((query.get("heartbeat") or [""])[0])
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -4307,7 +4709,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
             while True:
                 with _NOTIFY_COND:
-                    _NOTIFY_COND.wait(timeout=15.0)
+                    _NOTIFY_COND.wait(timeout=heartbeat_sec)
                     cfg = _NOTIFY_CONFIG_CACHE or _sanitize_notify_config(None)
                     eff_scope = (
                         scope_param
@@ -4954,7 +5356,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                     conn = open_ro_db()
                     try:
                         r = conn.execute(
-                            "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE id = ?",
+                            "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?",
                             (cid,),
                         ).fetchone()
                         if r:
@@ -4963,14 +5365,20 @@ class BoardHandler(BaseHTTPRequestHandler):
                         conn.close()
                 except Exception:
                     pass
-            ls_data, _ = call_conversation_service(
-                "GetConversation", {"conversationId": cid}, timeout=2.0
+            db_is_running = (
+                db_status == "CASCADE_RUN_STATUS_RUNNING"
+                or (bool(db_nfi) and not bool(db_killed))
             )
-            ls_conv = (
-                (ls_data or {}).get("conversation")
-                or (ls_data if isinstance(ls_data, dict) and ls_data.get("id") else {})
-            )
-            ls_run_state = (ls_conv.get("state") or {}).get("runState", "")
+            ls_run_state = ""
+            if not db_is_running:
+                ls_data, _ = call_conversation_service(
+                    "GetConversation", {"conversationId": cid}, timeout=2.0
+                )
+                ls_conv = (
+                    (ls_data or {}).get("conversation")
+                    or (ls_data if isinstance(ls_data, dict) and ls_data.get("id") else {})
+                )
+                ls_run_state = (ls_conv.get("state") or {}).get("runState", "")
             running_subs = _get_running_subagent_ids(cid)
             activity = _get_transcript_activity(cid)
             eff_status, _ = _normalize_status(

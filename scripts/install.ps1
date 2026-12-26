@@ -219,7 +219,6 @@ hooks["agy-remote-stop"] = {
 ask_cmd = f'"{py_bin}" "{ask_hook_dest}" --sidecar-id "{sidecar_id}"'
 hooks["agy-remote-ask-guard"] = {
     "enabled": True,
-    "PreInvocation": [{"type": "command", "command": ask_cmd, "timeout": 5}],
     "PreToolUse": [
         {
             "matcher": "ask_question",

@@ -1114,5 +1114,642 @@ class TestCliProjectFiltering(unittest.TestCase):
                 httpd.server_close()
 
 
+class TestPerformanceOptimizations(unittest.TestCase):
+    def test_http_json_gzip_and_static_etag_304(self):
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = "perf-test-token-123456"
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-perf",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_PORT": "0",
+                    "BOARD_ACCESS_TOKEN": token,
+                }
+            )
+            # Prepare DB with enough conversations so JSON body exceeds 1024 bytes
+            db_path = Path(tmp) / "conversation_summaries.db"
+            con = sqlite3.connect(db_path)
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    source TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    last_user_input_time TEXT,
+                    not_fully_idle INTEGER,
+                    killed INTEGER
+                )
+                """
+            )
+            for i in range(15):
+                cid = f"10000000-0000-0000-0000-{i:012d}"
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        cid,
+                        f"性能测试会话标题-{i}-" + ("长" * 20),
+                        f"摘要内容-{i}-" + ("测" * 40),
+                        10 + i,
+                        "2026-12-26T00:00:00Z",
+                        "",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "app",
+                        "outside-of-project",
+                        "",
+                        "2026-12-26T00:00:00Z",
+                        0,
+                        0,
+                    ),
+                )
+            con.commit()
+            con.close()
+
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                auth_hdr = {"Authorization": f"Bearer {token}"}
+                # 1. Without Accept-Encoding: gzip -> uncompressed JSON
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/conversations?limit=50", headers=auth_hdr)
+                resp = conn.getresponse()
+                raw_plain = resp.read()
+                hdrs_plain = dict(resp.getheaders())
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertNotEqual(hdrs_plain.get("Content-Encoding"), "gzip")
+                self.assertGreaterEqual(len(raw_plain), 1024)
+                plain_obj = json.loads(raw_plain.decode("utf-8"))
+
+                # 2. With Accept-Encoding: gzip -> gzip JSON
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "GET",
+                    "/api/conversations?limit=50",
+                    headers={**auth_hdr, "Accept-Encoding": "gzip"},
+                )
+                resp = conn.getresponse()
+                raw_gz = resp.read()
+                hdrs_gz = dict(resp.getheaders())
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(hdrs_gz.get("Content-Encoding"), "gzip")
+                self.assertIn("Accept-Encoding", hdrs_gz.get("Vary", ""))
+                self.assertLess(len(raw_gz), len(raw_plain))
+                self.assertEqual(json.loads(gzip.decompress(raw_gz).decode("utf-8")), plain_obj)
+
+                # 3. Static asset ETag + gzip + If-None-Match -> 304
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/process.js", headers={"Accept-Encoding": "gzip"})
+                resp = conn.getresponse()
+                js_gz = resp.read()
+                js_hdrs = dict(resp.getheaders())
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                etag = js_hdrs.get("ETag", "")
+                self.assertTrue(etag.startswith('W/"'))
+                self.assertEqual(js_hdrs.get("Content-Encoding"), "gzip")
+                self.assertIn("process", gzip.decompress(js_gz).decode("utf-8"))
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "GET",
+                    "/process.js",
+                    headers={"If-None-Match": etag, "Accept-Encoding": "gzip"},
+                )
+                resp = conn.getresponse()
+                body_304 = resp.read()
+                hdrs_304 = dict(resp.getheaders())
+                conn.close()
+                self.assertEqual(resp.status, 304)
+                self.assertEqual(body_304, b"")
+                self.assertEqual(hdrs_304.get("ETag"), etag)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_parse_transcript_incremental_cache_consistency_and_concurrency(self):
+        cid = "22222222-2222-2222-2222-222222222222"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            log_dir = Path(tmp) / "brain" / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tpath = log_dir / "transcript.jsonl"
+            full_path = log_dir / "transcript_full.jsonl"
+
+            base_lines = [
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "content": "<USER_REQUEST>第一轮任务</USER_REQUEST>",
+                    "created_at": "2026-12-26T00:00:00Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "content": "",
+                    "thinking": "先读文件",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 50,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/a.py"}}],
+                    "created_at": "2026-12-26T00:00:01Z",
+                },
+                {
+                    "type": "GENERIC",
+                    "step_index": 2,
+                    "content": "content-of-a",
+                    "created_at": "2026-12-26T00:00:02Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 3,
+                    "content": "",
+                    "thinking": "继续检查",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1100,
+                    "cache_read_tokens": 1200,
+                    "output_tokens": 60,
+                    "tool_calls": [
+                        {
+                            "name": "ask_question",
+                            "args": {"questions": [{"question": "确认吗？", "options": ["是", "否"]}]},
+                        }
+                    ],
+                    "created_at": "2026-12-26T00:00:03Z",
+                },
+                {
+                    "type": "CHECKPOINT",
+                    "step_index": 4,
+                    "content": "上下文压缩完成",
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 1000,
+                    "created_at": "2026-12-26T00:00:04Z",
+                },
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 5,
+                    "content": "<USER_REQUEST>第二轮开始</USER_REQUEST>",
+                    "created_at": "2026-12-26T00:00:05Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 6,
+                    "content": "",
+                    "thinking": "silent 1",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 800,
+                    "cache_read_tokens": 400,
+                    "output_tokens": 30,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}],
+                    "created_at": "2026-12-26T00:00:06Z",
+                },
+                {
+                    "type": "GENERIC",
+                    "step_index": 7,
+                    "content": "file1\nfile2",
+                    "created_at": "2026-12-26T00:00:07Z",
+                },
+            ]
+            tpath.write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in base_lines) + "\n",
+                encoding="utf-8",
+            )
+            full_path.write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in base_lines) + "\n",
+                encoding="utf-8",
+            )
+
+            # Warm cache (full parse)
+            items1, meta1, stats1 = mod._parse_transcript_items(cid)
+            # Level 1 cache hit
+            items1b, meta1b, stats1b = mod._parse_transcript_items(cid)
+            self.assertEqual(items1, items1b)
+            self.assertEqual(meta1, meta1b)
+            self.assertEqual(stats1, stats1b)
+
+            # Append second silent tool turn + final answer (exercises Level 2 incremental resume)
+            appended = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 8,
+                    "content": "",
+                    "thinking": "silent 2",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 900,
+                    "cache_read_tokens": 800,
+                    "output_tokens": 40,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/b.py"}}],
+                    "created_at": "2026-12-26T00:00:08Z",
+                },
+                {
+                    "type": "GENERIC",
+                    "step_index": 9,
+                    "content": "ok-b",
+                    "created_at": "2026-12-26T00:00:09Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 10,
+                    "content": "最终答复",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 950,
+                    "cache_read_tokens": 1100,
+                    "output_tokens": 70,
+                    "created_at": "2026-12-26T00:00:10Z",
+                },
+            ]
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(json.dumps(x, ensure_ascii=False) for x in appended) + "\n")
+            with full_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(json.dumps(x, ensure_ascii=False) for x in appended) + "\n")
+
+            inc_items, inc_meta, inc_stats = mod._parse_transcript_items(cid)
+
+            # Concurrent reads under cache must remain identical and error-free
+            results = []
+            errs = []
+
+            def _worker():
+                try:
+                    results.append(mod._parse_transcript_items(cid))
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(errs, [])
+            self.assertEqual(len(results), 6)
+
+            # Clear cache and compare against fresh full parse
+            with mod._TRANSCRIPT_ITEMS_LOCK:
+                mod._TRANSCRIPT_ITEMS_CACHE.clear()
+            full_items, full_meta, full_stats = mod._parse_transcript_items(cid)
+            self.assertEqual(inc_items, full_items)
+            self.assertEqual(inc_meta, full_meta)
+            self.assertEqual(inc_stats, full_stats)
+
+            # Rewrite/truncate file -> overwrites stale cache size and stays consistent after regrowing
+            rewritten = [
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "content": "<USER_REQUEST>重写会话</USER_REQUEST>",
+                    "created_at": "2026-12-26T00:01:00Z",
+                }
+            ]
+            tpath.write_text(json.dumps(rewritten[0], ensure_ascii=False) + "\n", encoding="utf-8")
+            old_size = mod._TRANSCRIPT_ITEMS_CACHE[cid]["size"]
+            rw_items, _, _ = mod._parse_transcript_items(cid)
+            self.assertEqual(len(rw_items), 1)
+            self.assertEqual(rw_items[0]["content"], "重写会话")
+            self.assertEqual(mod._TRANSCRIPT_ITEMS_CACHE[cid]["size"], tpath.stat().st_size)
+            self.assertLess(mod._TRANSCRIPT_ITEMS_CACHE[cid]["size"], old_size)
+
+            # Regrow rewritten transcript past the pre-truncation size -> matches fresh full parse
+            regrow_lines = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": i,
+                    "content": f"新回复-{i}-" + ("内" * 120),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 100 + i,
+                    "cache_read_tokens": 50,
+                    "output_tokens": 20,
+                    "created_at": f"2026-12-26T00:01:{i:02d}Z",
+                }
+                for i in range(1, 12)
+            ]
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(json.dumps(x, ensure_ascii=False) for x in regrow_lines) + "\n")
+            self.assertGreater(tpath.stat().st_size, old_size)
+            regrow_inc, regrow_meta, regrow_stats = mod._parse_transcript_items(cid)
+            with mod._TRANSCRIPT_ITEMS_LOCK:
+                mod._TRANSCRIPT_ITEMS_CACHE.clear()
+            regrow_full, regrow_full_meta, regrow_full_stats = mod._parse_transcript_items(cid)
+            self.assertEqual(regrow_inc, regrow_full)
+            self.assertEqual(regrow_meta, regrow_full_meta)
+            self.assertEqual(regrow_stats, regrow_full_stats)
+
+    def test_parse_transcript_delayed_full_flush_backfills_user_input(self):
+        cid = "23232323-2323-2323-2323-232323232323"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            log_dir = Path(tmp) / "brain" / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tpath = log_dir / "transcript.jsonl"
+            full_path = log_dir / "transcript_full.jsonl"
+
+            truncated_user = {
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "content": "<USER_REQUEST>长消息开头 <truncated 500 bytes></USER_REQUEST>",
+                "truncated_fields": ["content"],
+                "created_at": "2026-12-26T00:00:00Z",
+            }
+            full_user = {
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "content": "<USER_REQUEST>这是完整无截断的用户长消息内容</USER_REQUEST>",
+                "created_at": "2026-12-26T00:00:00Z",
+            }
+            tpath.write_text(json.dumps(truncated_user, ensure_ascii=False) + "\n", encoding="utf-8")
+            # transcript_full.jsonl exists but has not flushed step 0 yet
+            full_path.write_text("", encoding="utf-8")
+
+            items_first, _, _ = mod._parse_transcript_items(cid)
+            self.assertIn("<truncated", items_first[0]["content"])
+            # Safe checkpoint must NOT freeze the unhydrated truncated USER_INPUT
+            self.assertEqual(mod._TRANSCRIPT_ITEMS_CACHE[cid]["safe_byte_offset"], 0)
+
+            # Now full_path flushes step 0 and both files append a PLANNER_RESPONSE
+            reply = {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "content": "收到完整消息",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 0,
+                "output_tokens": 10,
+                "created_at": "2026-12-26T00:00:01Z",
+            }
+            full_path.write_text(
+                json.dumps(full_user, ensure_ascii=False)
+                + "\n"
+                + json.dumps(reply, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(reply, ensure_ascii=False) + "\n")
+
+            items_after, _, _ = mod._parse_transcript_items(cid)
+            self.assertEqual(items_after[0]["content"], "这是完整无截断的用户长消息内容")
+            self.assertEqual(items_after[1]["content"], "收到完整消息")
+
+    def test_mark_conversation_read_skips_redundant_disk_write(self):
+        cid = "33333333-3333-3333-3333-333333333333"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            act = {"last_reply_ts": 1700000000.0, "last_reply_step": 5}
+            mod._mark_conversation_read(cid, "2026-12-26T00:00:00Z", 10, activity=act)
+            st_after_first = mod.READ_STATE_PATH.stat()
+            ver_after_first = mod._BOARD_STATE_VERSION
+
+            time.sleep(0.02)
+            # Same step & reply_step & older/equal ts -> no rewrite, no version bump
+            mod._mark_conversation_read(cid, "2026-12-26T00:00:00Z", 10, activity=act)
+            st_after_second = mod.READ_STATE_PATH.stat()
+            ver_after_second = mod._BOARD_STATE_VERSION
+            self.assertEqual(st_after_first.st_mtime_ns, st_after_second.st_mtime_ns)
+            self.assertEqual(ver_after_first, ver_after_second)
+
+            # Higher step -> writes and bumps state version
+            mod._mark_conversation_read(cid, "2026-12-26T00:00:05Z", 12, activity=act)
+            self.assertGreater(mod._BOARD_STATE_VERSION, ver_after_second)
+
+            # Detail view on running conversation with mark_read=True skips _mark_conversation_read
+            db_path = Path(tmp) / "conversation_summaries.db"
+            con = sqlite3.connect(db_path)
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER,
+                    last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT,
+                    project_id TEXT, parent_conversation_id TEXT, last_user_input_time TEXT,
+                    not_fully_idle INTEGER, killed INTEGER
+                )
+                """
+            )
+            run_cid = "44444444-4444-4444-4444-444444444444"
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_cid, "运行中会话", "", 5, "2026-12-26T00:00:10Z", "",
+                    "CASCADE_RUN_STATUS_RUNNING", "app", "outside-of-project", "",
+                    "2026-12-26T00:00:09Z", 0, 0,
+                ),
+            )
+            con.commit()
+            con.close()
+            st_before_run = mod.READ_STATE_PATH.stat().st_mtime_ns
+            ver_before_run = mod._BOARD_STATE_VERSION
+            detail = mod.get_conversation_detail(run_cid, mark_read=True)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["meta"]["status"], "running")
+            self.assertEqual(mod.READ_STATE_PATH.stat().st_mtime_ns, st_before_run)
+            self.assertEqual(mod._BOARD_STATE_VERSION, ver_before_run)
+
+            # Transition running -> idle with new reply; mark_read=True must mark it read
+            log_dir = Path(tmp) / "brain" / run_cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            reply_line = {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 8,
+                "content": "完成回复",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "output_tokens": 10,
+                "created_at": "2026-12-26T00:00:20Z",
+            }
+            (log_dir / "transcript.jsonl").write_text(
+                json.dumps(reply_line, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            con = sqlite3.connect(db_path)
+            con.execute(
+                "UPDATE conversation_summaries SET status = ?, step_count = ?, last_modified_time = ? WHERE conversation_id = ?",
+                ("CASCADE_RUN_STATUS_IDLE", 8, "2026-12-26T00:00:20Z", run_cid),
+            )
+            con.commit()
+            con.close()
+
+            detail_idle = mod.get_conversation_detail(run_cid, mark_read=True)
+            self.assertIsNotNone(detail_idle)
+            self.assertEqual(detail_idle["meta"]["status"], "idle")
+            self.assertFalse(detail_idle["meta"]["unread"])
+            saved_seen = mod._load_read_state()["seen"].get(run_cid) or {}
+            self.assertGreaterEqual(int(saved_seen.get("reply_step") or 0), 8)
+
+    def test_stop_endpoint_queries_sqlite_conversation_id_and_stops_subagents(self):
+        parent_cid = "55555555-5555-5555-5555-555555555555"
+        child_cid = "66666666-6666-6666-6666-666666666666"
+        token = "stop-test-token-123456"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-stop-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_PORT": "0",
+                    "BOARD_ACCESS_TOKEN": token,
+                }
+            )
+            db_path = Path(tmp) / "conversation_summaries.db"
+            con = sqlite3.connect(db_path)
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER,
+                    last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT,
+                    project_id TEXT, parent_conversation_id TEXT, last_user_input_time TEXT,
+                    not_fully_idle INTEGER, killed INTEGER
+                )
+                """
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    parent_cid, "父会话", "", 3, "2026-12-26T00:00:00Z", "",
+                    "CASCADE_RUN_STATUS_RUNNING", "app", "outside-of-project", "",
+                    "2026-12-26T00:00:00Z", 0, 0,
+                ),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    child_cid, "子代理", "", 2, "2026-12-26T00:00:01Z", "",
+                    "CASCADE_RUN_STATUS_RUNNING", "app", "outside-of-project", parent_cid,
+                    "2026-12-26T00:00:00Z", 0, 0,
+                ),
+            )
+            con.commit()
+            con.close()
+
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    f"/api/conversations/{parent_cid}/stop",
+                    body=json.dumps({"message": "急停验证"}).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(data["stop_pending"])
+                self.assertEqual(data["stopped_subagents"], 1)
+                self.assertTrue((mod.STOP_FLAGS_DIR / f"{parent_cid}.json").is_file())
+                self.assertTrue((mod.STOP_FLAGS_DIR / f"{child_cid}.json").is_file())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_usage_scan_cache_hits_and_refreshes_on_append(self):
+        cid = "77777777-7777-7777-7777-777777777777"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            log_dir = Path(tmp) / "brain" / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tpath = log_dir / "transcript.jsonl"
+            line1 = {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 50,
+                "output_tokens": 20,
+            }
+            tpath.write_text(json.dumps(line1) + "\n", encoding="utf-8")
+
+            res1 = mod._scan_transcript_usage(cid)
+            self.assertEqual(res1["turns"], 1)
+            self.assertEqual(res1["input_tokens"], 100)
+            # Mutate returned copy -> cached copy must remain intact
+            res1["input_tokens"] = 999999
+            res2 = mod._scan_transcript_usage(cid)
+            self.assertEqual(res2["input_tokens"], 100)
+
+            # Append second turn -> cache invalidates automatically
+            line2 = {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 150,
+                "output_tokens": 30,
+            }
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(line2) + "\n")
+            res3 = mod._scan_transcript_usage(cid)
+            self.assertEqual(res3["turns"], 2)
+            self.assertEqual(res3["input_tokens"], 300)
+            self.assertEqual(res3["cache_read_tokens"], 200)
+            self.assertEqual(res3["output_tokens"], 50)
+
+    def test_stop_guard_combined_pre_invocation_priority_and_idempotency(self):
+        cid = "88888888-8888-8888-8888-888888888888"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["ANTIGRAVITY_APP_DATA_DIR"] = tmp
+            stop_cmd = [sys.executable, str(HOOK_PATH), "--sidecar-id", "agy-remote-combo"]
+            ask_cmd = [sys.executable, str(ASK_HOOK_PATH), "--sidecar-id", "agy-remote-combo"]
+
+            data_dir = Path(tmp) / "sidecar_data" / "agy-remote-combo" / "data"
+            flag_dir = data_dir / "stop_flags"
+            sess_dir = data_dir / "mobile_sessions"
+            flag_dir.mkdir(parents=True, exist_ok=True)
+            sess_dir.mkdir(parents=True, exist_ok=True)
+
+            # Both stop flag and uninjected mobile session exist -> stop wins!
+            (flag_dir / f"{cid}.json").write_text(
+                json.dumps({"message": "急停优先", "expires_at": time.time() + 60}),
+                encoding="utf-8",
+            )
+            (sess_dir / f"{cid}.json").write_text(
+                json.dumps({"conversation_id": cid, "expires_at": time.time() + 600, "prompt_injected": False}),
+                encoding="utf-8",
+            )
+            payload = json.dumps({"conversationId": cid, "hookEventName": "PreInvocation"})
+            proc1 = subprocess.run(stop_cmd, input=payload, text=True, capture_output=True, env=env, check=True)
+            out1 = json.loads(proc1.stdout)
+            self.assertEqual(out1.get("terminationBehavior"), "terminate")
+            self.assertEqual(out1["injectSteps"][0]["errorMessage"]["userMessage"], "急停优先")
+
+            # Next PreInvocation with flag consumed -> stop_guard injects SYSTEM_NOTICE once
+            proc2 = subprocess.run(stop_cmd, input=payload, text=True, capture_output=True, env=env, check=True)
+            out2 = json.loads(proc2.stdout)
+            self.assertIn("[MOBILE-REMOTE-NO-ASK-QUESTION]", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Subsequent ask_guard.py or stop_guard.py PreInvocation -> idempotent {}
+            proc3 = subprocess.run(ask_cmd, input=payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc3.stdout), {})
+            proc4 = subprocess.run(stop_cmd, input=payload, text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(json.loads(proc4.stdout), {})
+
+    def test_notification_sse_heartbeat_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            parse_hb = mod.BoardHandler._parse_sse_heartbeat
+            self.assertEqual(parse_hb(""), 15.0)
+            self.assertEqual(parse_hb("invalid"), 15.0)
+            self.assertEqual(parse_hb("NaN"), 15.0)
+            self.assertEqual(parse_hb("5"), 15.0)
+            self.assertEqual(parse_hb("45"), 45.0)
+            self.assertEqual(parse_hb("120"), 60.0)
+
+
 if __name__ == "__main__":
     unittest.main()

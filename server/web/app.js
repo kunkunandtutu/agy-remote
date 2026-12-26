@@ -1,5 +1,5 @@
 // AGY Remote PWA Frontend — zero external dependencies, XSS-safe Markdown
-import { conversationRows, renderActivity, renderNotice } from "./process.js?v=1.3.0";
+import { clearActivityRenderCache, conversationRows, renderActivity, renderNotice } from "./process.js?v=1.4.0";
 
 const state = {
   authenticated: false,
@@ -20,6 +20,7 @@ const state = {
   searchQuery: "",
   includeArchived: false,
   activeConvId: "",
+  lastDetailConvId: "",
   activeDetail: null,
   usageData: null,
   usageCid: null,
@@ -28,6 +29,10 @@ const state = {
   usageSubagentsExpanded: false,
   detailReqSeq: 0,
   detailLoading: false,
+  detailRefreshing: false,
+  detailRefreshPending: false,
+  detailAbortCtrl: null,
+  listAbortCtrl: null,
   pendingOpenScrollMode: null,
   sse: null,
   searchTimer: null,
@@ -118,7 +123,13 @@ function syncNativeTheme() {
 
 const COPY_STORE_LIMIT = 3000;
 const copyTextStore = new Map();
+const copyIdByText = new Map();
 let copyTextSeq = 0;
+
+function clearCopyTextStore() {
+  copyTextStore.clear();
+  copyIdByText.clear();
+}
 
 const COPY_ICON_SVG =
   `<svg class="copy-btn-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
@@ -132,11 +143,23 @@ const CHECK_ICON_SVG =
   `</svg>`;
 
 function registerCopyText(text) {
+  const val = String(text ?? "");
+  const existing = copyIdByText.get(val);
+  if (existing && copyTextStore.has(existing)) {
+    return existing;
+  }
   const id = `cp_${++copyTextSeq}`;
-  copyTextStore.set(id, String(text ?? ""));
+  copyTextStore.set(id, val);
+  copyIdByText.set(val, id);
   if (copyTextStore.size > COPY_STORE_LIMIT) {
     const oldest = copyTextStore.keys().next().value;
-    if (oldest !== undefined) copyTextStore.delete(oldest);
+    if (oldest !== undefined) {
+      const oldVal = copyTextStore.get(oldest);
+      copyTextStore.delete(oldest);
+      if (oldVal !== undefined && copyIdByText.get(oldVal) === oldest) {
+        copyIdByText.delete(oldVal);
+      }
+    }
   }
   return id;
 }
@@ -838,8 +861,12 @@ function patchLocalFromMeta(cid, meta) {
   });
 }
 
-function openList() {
+function openList(prefetchedData = null) {
   stopHandoffPoll();
+  state.detailAbortCtrl?.abort();
+  state.detailAbortCtrl = null;
+  state.detailRefreshing = false;
+  state.detailRefreshPending = false;
   state.detailReqSeq += 1;
   state.detailLoading = false;
   state.activeConvId = "";
@@ -852,6 +879,16 @@ function openList() {
   syncNativeActiveConversation("");
   $("detail-view").classList.add("hidden");
   $("list-view").classList.remove("hidden");
+  if (prefetchedData && Array.isArray(prefetchedData.conversations)) {
+    state.projects = prefetchedData.projects || [];
+    state.totalRunning = prefetchedData.total_running || 0;
+    state.totalUnread = prefetchedData.total_unread || 0;
+    state.allConversations = prefetchedData.conversations;
+    state.listLoaded = true;
+    applyLocalFiltersAndRender();
+    connectSSE("");
+    return;
+  }
   if (state.listLoaded && !state.searchQuery) {
     applyLocalFiltersAndRender();
   }
@@ -881,6 +918,9 @@ function applyLocalFiltersAndRender() {
 }
 
 async function loadConversations(silent = false) {
+  state.listAbortCtrl?.abort();
+  const ctrl = new AbortController();
+  state.listAbortCtrl = ctrl;
   const seq = ++state.listReqSeq;
   const params = new URLSearchParams();
   const hasRemoteSearch = Boolean(state.searchQuery);
@@ -895,7 +935,7 @@ async function loadConversations(silent = false) {
   if (state.includeArchived) params.set("include_archived", "1");
 
   try {
-    const data = await api(`/api/conversations?${params.toString()}`);
+    const data = await api(`/api/conversations?${params.toString()}`, { signal: ctrl.signal });
     if (seq !== state.listReqSeq) return;
     state.projects = data.projects || [];
     state.totalRunning = data.total_running || 0;
@@ -911,7 +951,12 @@ async function loadConversations(silent = false) {
       applyLocalFiltersAndRender();
     }
   } catch (err) {
+    if (err?.name === "AbortError") return;
     if (!silent) showToast(err.message);
+  } finally {
+    if (state.listAbortCtrl === ctrl) {
+      state.listAbortCtrl = null;
+    }
   }
 }
 
@@ -1097,11 +1142,20 @@ function getNativeAppStatus() {
 // Detail View Rendering
 // ---------------------------------------------------------------------------
 
-async function openDetail(cid) {
+async function openDetail(cid, prefetchedDetail = null) {
   stopHandoffPoll();
+  state.detailAbortCtrl?.abort();
+  state.detailAbortCtrl = null;
+  state.detailRefreshing = false;
+  state.detailRefreshPending = false;
   if (state.activeConvId && state.activeConvId !== cid) {
     clearAttachmentQueue("msg", false);
   }
+  if (state.lastDetailConvId && state.lastDetailConvId !== cid) {
+    clearCopyTextStore();
+    clearActivityRenderCache();
+  }
+  state.lastDetailConvId = cid;
   const reqSeq = ++state.detailReqSeq;
   const openScrollMode =
     state.pendingOpenScrollMode && state.pendingOpenScrollMode.cid === cid
@@ -1131,11 +1185,21 @@ async function openDetail(cid) {
   $("subagent-panel")?.classList.add("hidden");
   const msgContainer = $("chat-messages");
   msgContainer.dataset.convId = "";
-  msgContainer.innerHTML = `<div class="empty-state">加载对话中…</div>`;
+  if (!prefetchedDetail) {
+    msgContainer.innerHTML = `<div class="empty-state">加载对话中…</div>`;
+  }
   connectSSE(cid);
 
+  let ctrl = null;
   try {
-    const detail = await api(`/api/conversations/${encodeURIComponent(cid)}?limit=50&mark_read=1`);
+    let detail = prefetchedDetail;
+    if (!detail) {
+      ctrl = new AbortController();
+      state.detailAbortCtrl = ctrl;
+      detail = await api(`/api/conversations/${encodeURIComponent(cid)}?limit=50&mark_read=1`, {
+        signal: ctrl.signal,
+      });
+    }
     if (state.activeConvId !== cid || reqSeq !== state.detailReqSeq) return;
     state.activeDetail = detail;
     patchLocalFromMeta(cid, detail.meta);
@@ -1146,10 +1210,14 @@ async function openDetail(cid) {
     renderMessages(detail.items || [], openScrollMode);
     syncNativeWatchState();
   } catch (err) {
+    if (err?.name === "AbortError") return;
     if (state.activeConvId !== cid || reqSeq !== state.detailReqSeq) return;
     showToast(err.message);
     $("chat-messages").innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
   } finally {
+    if (ctrl && state.detailAbortCtrl === ctrl) {
+      state.detailAbortCtrl = null;
+    }
     if (reqSeq === state.detailReqSeq) {
       state.detailLoading = false;
     }
@@ -1159,16 +1227,24 @@ async function openDetail(cid) {
 async function refreshActiveConversation() {
   const cid = state.activeConvId;
   if (!cid || state.detailLoading) return;
+  if (state.detailRefreshing) {
+    state.detailRefreshPending = true;
+    return;
+  }
   const reqSeq = state.detailReqSeq;
   const scrollEl = $("chat-scroll");
   const nearBottom =
     scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 100;
+  const ctrl = new AbortController();
+  state.detailAbortCtrl = ctrl;
+  state.detailRefreshing = true;
   try {
     const curCount = state.activeDetail?.items?.length || 50;
     const markParam = nearBottom ? "&mark_read=1" : "";
 
     const detail = await api(
-      `/api/conversations/${encodeURIComponent(cid)}?limit=${Math.max(50, curCount)}${markParam}`
+      `/api/conversations/${encodeURIComponent(cid)}?limit=${Math.max(50, curCount)}${markParam}`,
+      { signal: ctrl.signal }
     );
     if (state.activeConvId !== cid || reqSeq !== state.detailReqSeq) return;
     state.activeDetail = detail;
@@ -1185,7 +1261,16 @@ async function refreshActiveConversation() {
       $("scroll-bottom-btn").classList.remove("hidden");
     }
   } catch {
-    // Ignore transient poll errors
+    // Ignore transient poll errors and AbortError
+  } finally {
+    if (state.detailAbortCtrl === ctrl) {
+      state.detailAbortCtrl = null;
+    }
+    state.detailRefreshing = false;
+    if (state.detailRefreshPending && state.activeConvId === cid && !state.detailLoading) {
+      state.detailRefreshPending = false;
+      refreshActiveConversation();
+    }
   }
 }
 
@@ -1735,7 +1820,9 @@ function openContextModal() {
   if (!cid || !cs) return;
   $("ctx-modal").classList.remove("hidden");
   renderContextModalBody(cs);
-  fetchConversationUsage(cid, { force: true });
+  const isRunning = state.activeDetail?.meta?.status === "running";
+  const hasCached = state.usageCid === cid && Boolean(state.usageData);
+  fetchConversationUsage(cid, { force: isRunning || !hasCached });
 }
 
 function formatQuotaWindowLabel(bucket) {
@@ -2298,19 +2385,52 @@ function hashTextSig(str) {
   return `${str.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
+function _strEdgeSig(s) {
+  const str = String(s || "");
+  if (str.length <= 128) return `${str.length}:${str}`;
+  return `${str.length}:${str.slice(0, 48)}:${str.slice(-64)}`;
+}
+
+function _todosSig(todos) {
+  if (!todos || !todos.length) return "";
+  return todos.map((t) => `${t?.status || ""}:${t?.text || ""}`).join(";");
+}
+
 function computeMessageSig(item) {
   const cid = state.activeConvId || "";
-  let askSelPart = "";
+  if (item.kind === "activity") {
+    const evs = item.events || [];
+    const lastEv = evs.length ? evs[evs.length - 1] : null;
+    let lastPart = "";
+    if (lastEv) {
+      if (lastEv.type === "thought" || lastEv.type === "progress") {
+        lastPart = `${lastEv.type}:${_strEdgeSig(lastEv.text)}`;
+      } else if (lastEv.type === "notice") {
+        lastPart = `notice:${lastEv.item?.level || ""}:${_strEdgeSig(lastEv.item?.content)}`;
+      } else {
+        lastPart = `tool:${lastEv.failed ? 1 : 0}:${lastEv.call?.status || ""}:${lastEv.call?.name || ""}:${_strEdgeSig(lastEv.call?.args)}:${_strEdgeSig(lastEv.result?.content)}:${_strEdgeSig(lastEv.result?.error)}:${lastEv.call?.args_ref || ""}:${lastEv.result?.content_ref || ""}:${lastEv.result?.error_ref || ""}`;
+      }
+    }
+    const raw = `activity|${item.idx ?? ""}|${item.step_index ?? ""}|${item.seq_start ?? ""}|${item.seq_end ?? ""}|${item.active ? 1 : 0}|${item.expanded ? 1 : 0}|${item.calls || 0}|${item.progress || 0}|${item.failures || 0}|${evs.length}|${lastPart}|${_todosSig(item.todos)}`;
+    return hashTextSig(raw);
+  }
+  let askPart = "";
   if (item.ask_questions && item.ask_questions.length) {
-    askSelPart = item.ask_questions
+    askPart = item.ask_questions
       .map((aq, aqIdx) => {
-        if (aq?.answered) return "";
+        const answered = aq?.answered ? 1 : 0;
+        const intercepted = aq?.intercepted ? 1 : 0;
+        const ans = aq?.answer_text || "";
+        if (answered) return `1:${intercepted}:${_strEdgeSig(ans)}`;
         const cardKey = getAskCardKey(cid, aq?.step_index || item.step_index, aqIdx);
-        return JSON.stringify(state.askSelections[cardKey] || null);
+        return `0:${JSON.stringify(state.askSelections[cardKey] || null)}`;
       })
       .join("|");
   }
-  return hashTextSig(JSON.stringify(item) + (askSelPart ? `#${askSelPart}` : ""));
+  const tcs = item.tool_calls || [];
+  const trs = item.tool_results || [];
+  const raw = `${item.kind || ""}|${item.subtype || ""}|${item.event_type || ""}|${item.level || ""}|${item.idx ?? ""}|${item.step_index ?? ""}|${item.seq_start ?? ""}|${item.seq_end ?? ""}|${item.status || ""}|${item.model || ""}|${item.created_at || ""}|${item.media_count || 0}|${_strEdgeSig(item.content)}|${_strEdgeSig(item.thinking)}|${tcs.length}|${trs.length}|${_todosSig(item.todos)}${askPart ? `#${askPart}` : ""}`;
+  return hashTextSig(raw);
 }
 
 function createMessageElement(item, key, sig) {
@@ -2511,7 +2631,7 @@ function renderAttachmentStrip(target) {
   strip.innerHTML = queue
     .map((item) => {
       const cls = `attach-chip ${item.is_image ? "is-image" : ""} ${item.uploading ? "uploading" : ""}`;
-      const previewUrl = item.url || item.objectUrl || "";
+      const previewUrl = item.objectUrl || item.url || "";
       if (item.is_image && previewUrl) {
         return `
           <div class="${cls}" data-attach-target="${target}" data-temp-id="${escapeHtml(item.tempId)}">
@@ -2652,10 +2772,11 @@ async function decodeImageSourceForCompression(file) {
 async function maybeCompressImageForUpload(file) {
   if (!shouldCompressImageFile(file)) return file;
   let decoded = null;
+  let canvas = null;
   try {
     decoded = await decodeImageSourceForCompression(file);
     const { dstW, dstH } = computeCompressedImageSize(decoded.width, decoded.height);
-    const canvas = document.createElement("canvas");
+    canvas = document.createElement("canvas");
     canvas.width = dstW;
     canvas.height = dstH;
     const ctx = canvas.getContext("2d");
@@ -2679,6 +2800,10 @@ async function maybeCompressImageForUpload(file) {
   } catch {
     return file;
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     if (decoded && decoded.cleanup) decoded.cleanup();
   }
 }
@@ -3426,7 +3551,6 @@ function bindEvents() {
     state.filterStatus = normalized;
     if (state.listLoaded && !state.searchQuery) {
       applyLocalFiltersAndRender();
-      loadConversations(true);
     } else {
       loadConversations(false);
     }
@@ -3561,7 +3685,6 @@ function bindEvents() {
     $("project-modal").classList.add("hidden");
     if (state.listLoaded && !state.searchQuery) {
       applyLocalFiltersAndRender();
-      loadConversations(true);
     } else {
       loadConversations(false);
     }
@@ -3999,19 +4122,27 @@ function bindEvents() {
   });
 
   let previousTop = 0;
+  let scrollRafPending = false;
   $("chat-scroll").addEventListener("scroll", () => {
-    const sc = $("chat-scroll");
-    const remaining = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-    const view = $("detail-view");
-    if (sc.scrollTop < previousTop && remaining > 220 && !$("composer-footer").contains(document.activeElement)) {
-      view.classList.add("reading");
-    } else if (sc.scrollTop > previousTop && remaining < 24 && view.classList.contains("reading")) {
-      view.classList.remove("reading");
-      sc.scrollTop = sc.scrollHeight;
-    }
-    previousTop = sc.scrollTop;
-    $("scroll-bottom-btn").classList.toggle("hidden", remaining < 120);
-  });
+    if (scrollRafPending) return;
+    scrollRafPending = true;
+    requestAnimationFrame(() => {
+      scrollRafPending = false;
+      const sc = $("chat-scroll");
+      const remaining = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      const view = $("detail-view");
+      if (sc.scrollTop < previousTop && remaining > 220 && !$("composer-footer").contains(document.activeElement)) {
+        view.classList.add("reading");
+      } else if (sc.scrollTop > previousTop && remaining < 24 && view.classList.contains("reading")) {
+        view.classList.remove("reading");
+        requestAnimationFrame(() => {
+          sc.scrollTop = sc.scrollHeight;
+        });
+      }
+      previousTop = sc.scrollTop;
+      $("scroll-bottom-btn").classList.toggle("hidden", remaining < 120);
+    });
+  }, { passive: true });
   $("quick-reply").addEventListener("click", () => {
     $("detail-view").classList.remove("reading");
     $("msg-input").focus();
@@ -4192,8 +4323,8 @@ function extractHashToken() {
   }
 }
 
-async function bootstrapAuth() {
-  const hashToken = extractHashToken();
+async function bootstrapAuth(initialHashToken = "") {
+  const hashToken = initialHashToken || extractHashToken();
   if (hashToken) {
     try {
       await performTokenLogin(hashToken);
@@ -4285,9 +4416,41 @@ async function init() {
   bindEvents();
   bindAuthAndNativeControls();
   setInterval(refreshRelativeTimesInDOM, 30000);
-  const authed = await bootstrapAuth();
-  if (authed) {
-    await syncRoute();
+  let authed = false;
+  const hashToken = extractHashToken();
+  if (!hashToken) {
+    const initRoute = parseRoute();
+    const prefetchCtrl = new AbortController();
+    const prefetchPromise = initRoute
+      ? fetch(`/api/conversations/${encodeURIComponent(initRoute)}?limit=50&mark_read=1`, {
+          credentials: "same-origin",
+          signal: prefetchCtrl.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : fetch("/api/conversations?limit=200", {
+          credentials: "same-origin",
+          signal: prefetchCtrl.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+    authed = await bootstrapAuth();
+    if (!authed) {
+      prefetchCtrl.abort();
+    } else {
+      const prefetched = await prefetchPromise;
+      document.querySelectorAll("dialog.board-reader").forEach((dialog) => dialog.close());
+      if (initRoute) {
+        await openDetail(initRoute, prefetched);
+      } else {
+        openList(prefetched);
+      }
+    }
+  } else {
+    authed = await bootstrapAuth(hashToken);
+    if (authed) {
+      await syncRoute();
+    }
   }
   try {
     window.AndroidBridge?.onWebReady?.();

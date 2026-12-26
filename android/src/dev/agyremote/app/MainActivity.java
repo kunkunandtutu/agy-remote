@@ -20,6 +20,7 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.media.ExifInterface;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -107,6 +108,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private boolean isDarkTheme;
     private boolean hasBeenPaused = false;
+    private boolean pendingReconnectOnResume = false;
     private boolean webReady = false;
     private boolean showingLocalPage = false;
     private long lastBackPressMs = 0L;
@@ -117,6 +119,7 @@ public class MainActivity extends Activity {
     private String pendingSharePayloadJson = null;
     private boolean pendingStartWatchAfterPerm = false;
     private int pendingWatchCount = 1;
+    private int lastKnownActiveCount = 0;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -1014,7 +1017,6 @@ public class MainActivity extends Activity {
     private File compressImageToJpeg(File srcFile) {
         File outFile = null;
         Bitmap decoded = null;
-        Bitmap transformed = null;
         Bitmap canvasBmp = null;
         try {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -1106,16 +1108,18 @@ public class MainActivity extends Activity {
                     break;
             }
 
-            transformed = Bitmap.createBitmap(
-                    decoded, 0, 0, decoded.getWidth(), decoded.getHeight(), matrix, true
-            );
-            canvasBmp = Bitmap.createBitmap(
-                    transformed.getWidth(), transformed.getHeight(), Bitmap.Config.ARGB_8888
-            );
+            RectF srcRect = new RectF(0f, 0f, decoded.getWidth(), decoded.getHeight());
+            RectF mappedBounds = new RectF();
+            matrix.mapRect(mappedBounds, srcRect);
+            matrix.postTranslate(-mappedBounds.left, -mappedBounds.top);
+
+            canvasBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(canvasBmp);
             canvas.drawColor(Color.WHITE);
             Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
-            canvas.drawBitmap(transformed, 0f, 0f, paint);
+            canvas.drawBitmap(decoded, matrix, paint);
+            decoded.recycle();
+            decoded = null;
 
             outFile = File.createTempFile("agy_share_cmp_", ".jpg", getCacheDir());
             try (OutputStream out = new FileOutputStream(outFile)) {
@@ -1138,11 +1142,8 @@ public class MainActivity extends Activity {
             }
             return null;
         } finally {
-            if (canvasBmp != null && canvasBmp != transformed && canvasBmp != decoded) {
+            if (canvasBmp != null) {
                 canvasBmp.recycle();
-            }
-            if (transformed != null && transformed != decoded) {
-                transformed.recycle();
             }
             if (decoded != null) {
                 decoded.recycle();
@@ -1501,9 +1502,14 @@ public class MainActivity extends Activity {
 
     private void triggerWebReconnect() {
         if (webView == null || isFinishing() || isDestroyed() || !BoardConfig.isConfigured(this)) return;
+        if (!NotifyWatchService.appInForeground) {
+            pendingReconnectOnResume = true;
+            return;
+        }
+        pendingReconnectOnResume = false;
         if (!webReady || !isTrustedWebUrl()) {
             loadConfiguredBoard();
-        } else if (NotifyWatchService.appInForeground) {
+        } else {
             webView.evaluateJavascript(
                     "window.__agyOnNetworkChange && window.__agyOnNetworkChange()",
                     null
@@ -1567,7 +1573,7 @@ public class MainActivity extends Activity {
                 && hasNotificationPermission()
                 && !NotifyWatchService.userStoppedExplicitly) {
             try {
-                NotifyWatchService.startWatching(this, 0);
+                NotifyWatchService.startWatching(this, lastKnownActiveCount);
             } catch (Exception ignored) {
             }
         }
@@ -1597,10 +1603,17 @@ public class MainActivity extends Activity {
         NotifyWatchService.windowHasFocus = hasWindowFocus();
         NotifyWatchService.userStoppedExplicitly = false;
         NotifyWatchService.clearAllAlertNotifications(this);
-        if (hasBeenPaused && webView != null && BoardConfig.isConfigured(this)) {
+        if ((hasBeenPaused || pendingReconnectOnResume) && webView != null && BoardConfig.isConfigured(this)) {
+            boolean needReconnect = pendingReconnectOnResume;
             hasBeenPaused = false;
+            pendingReconnectOnResume = false;
             if (!webReady || !isTrustedWebUrl()) {
                 loadConfiguredBoard();
+            } else if (needReconnect) {
+                webView.evaluateJavascript(
+                        "window.__agyOnNetworkChange && window.__agyOnNetworkChange()",
+                        null
+                );
             } else {
                 webView.evaluateJavascript(
                         "window.__agyOnResume && window.__agyOnResume()",
@@ -1685,6 +1698,7 @@ public class MainActivity extends Activity {
         public void setWatching(boolean active, int activeCount) {
             runOnUiThread(() -> {
                 if (!isTrustedWebUrl()) return;
+                lastKnownActiveCount = active ? Math.max(0, activeCount) : 0;
                 maybeStartWatchService(active, activeCount);
             });
         }
@@ -1693,6 +1707,7 @@ public class MainActivity extends Activity {
         public void stopWatching() {
             runOnUiThread(() -> {
                 if (!isTrustedWebUrl()) return;
+                lastKnownActiveCount = 0;
                 NotifyWatchService.stopWatching(MainActivity.this);
             });
         }

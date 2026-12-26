@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -35,6 +38,10 @@ public class NotifyWatchService extends Service {
 
     private static final String PREFS_NAME = "agy_remote_notify_prefs";
     private static final long IDLE_GRACE_MS = 10L * 60L * 1000L; // 10 minutes
+    private static final long QUICK_IDLE_GRACE_MS = 2L * 60L * 1000L; // 2 minutes for pure browsing
+    private static final long OFFLINE_RETRY_MS = 15L * 1000L; // wait longer when offline
+    private static final int SSE_HEARTBEAT_SEC = 45;
+    private static final int SSE_READ_TIMEOUT_MS = 95000;
     private static final int MAX_CONSECUTIVE_FAILS = 40;
     private static final double MAX_REPLAY_AGE_SEC = 900.0; // skip stale backlog older than 15 min
 
@@ -51,6 +58,7 @@ public class NotifyWatchService extends Service {
     private Thread workerThread;
     private int lastRunningCount = 0;
     private int lastWaitingCount = 0;
+    private volatile boolean sawActiveDuringService = false;
     private String activeOrigin = "";
     private long lastEventId = 0L;
 
@@ -206,15 +214,18 @@ public class NotifyWatchService extends Service {
 
         userStoppedExplicitly = false;
         int hintCount = intent != null ? intent.getIntExtra(EXTRA_ACTIVE_COUNT, 1) : 1;
-        if (hintCount > 0 && lastRunningCount == 0 && lastWaitingCount == 0) {
-            lastRunningCount = hintCount;
+        if (hintCount > 0) {
+            sawActiveDuringService = true;
+            if (lastRunningCount == 0 && lastWaitingCount == 0) {
+                lastRunningCount = hintCount;
+            }
         }
         stopRequested = false;
         serviceRunning = true;
 
         mainHandler.removeCallbacks(idleStopRunnable);
         if (lastRunningCount == 0 && lastWaitingCount == 0) {
-            mainHandler.postDelayed(idleStopRunnable, IDLE_GRACE_MS);
+            mainHandler.postDelayed(idleStopRunnable, currentIdleGraceMs());
         }
 
         startWorkerIfNeeded();
@@ -267,6 +278,25 @@ public class NotifyWatchService extends Service {
         workerThread.start();
     }
 
+    private long currentIdleGraceMs() {
+        return sawActiveDuringService ? IDLE_GRACE_MS : QUICK_IDLE_GRACE_MS;
+    }
+
+    private boolean isNetworkAvailable() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network active = cm.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            return caps != null;
+        } catch (SecurityException ignored) {
+            return true;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
     private void runSseLoop() {
         int consecutiveFails = 0;
         long[] backoffs = new long[]{3000L, 5000L, 10000L, 15000L};
@@ -282,9 +312,22 @@ public class NotifyWatchService extends Service {
                 reloadOriginCursor();
             }
 
+            if (!isNetworkAvailable()) {
+                try {
+                    Thread.sleep(OFFLINE_RETRY_MS);
+                } catch (InterruptedException ie) {
+                    if (stopRequested) break;
+                    reconnectRequested = false;
+                    consecutiveFails = 0;
+                    continue;
+                }
+                continue;
+            }
+
             HttpURLConnection conn = null;
             try {
-                String urlStr = origin + "/api/notifications/stream?since=" + lastEventId;
+                String urlStr = origin + "/api/notifications/stream?since=" + lastEventId
+                        + "&heartbeat=" + SSE_HEARTBEAT_SEC;
                 URL url = new URL(urlStr);
                 conn = (HttpURLConnection) url.openConnection();
                 activeConn = conn;
@@ -295,7 +338,7 @@ public class NotifyWatchService extends Service {
                     conn.setRequestProperty("Authorization", "Bearer " + token);
                 }
                 conn.setConnectTimeout(8000);
-                conn.setReadTimeout(35000);
+                conn.setReadTimeout(SSE_READ_TIMEOUT_MS);
                 conn.setDoInput(true);
 
                 int code = conn.getResponseCode();
@@ -340,10 +383,12 @@ public class NotifyWatchService extends Service {
                 }
             } catch (Exception ignored) {
                 if (stopRequested) break;
-                consecutiveFails++;
-                if (consecutiveFails >= MAX_CONSECUTIVE_FAILS) {
-                    mainHandler.post(this::stopWatchingSelf);
-                    break;
+                if (isNetworkAvailable()) {
+                    consecutiveFails++;
+                    if (consecutiveFails >= MAX_CONSECUTIVE_FAILS) {
+                        mainHandler.post(this::stopWatchingSelf);
+                        break;
+                    }
                 }
             } finally {
                 if (conn != null) {
@@ -366,6 +411,10 @@ public class NotifyWatchService extends Service {
                 } catch (InterruptedException ie) {
                     if (stopRequested) break;
                 }
+                continue;
+            }
+            if (!isNetworkAvailable()) {
+                reconnectRequested = false;
                 continue;
             }
             long delay = backoffs[Math.min(consecutiveFails, backoffs.length - 1)];
@@ -449,13 +498,18 @@ public class NotifyWatchService extends Service {
     }
 
     private void applyWatchState(int runningCount, int waitingCount) {
-        lastRunningCount = Math.max(0, runningCount);
-        lastWaitingCount = Math.max(0, waitingCount);
+        int cleanRunning = Math.max(0, runningCount);
+        int cleanWaiting = Math.max(0, waitingCount);
+        if (cleanRunning > 0 || cleanWaiting > 0) {
+            sawActiveDuringService = true;
+        }
+        lastRunningCount = cleanRunning;
+        lastWaitingCount = cleanWaiting;
         mainHandler.post(() -> {
             if (stopRequested) return;
             mainHandler.removeCallbacks(idleStopRunnable);
             if (lastRunningCount == 0 && lastWaitingCount == 0) {
-                mainHandler.postDelayed(idleStopRunnable, IDLE_GRACE_MS);
+                mainHandler.postDelayed(idleStopRunnable, currentIdleGraceMs());
             }
         });
     }

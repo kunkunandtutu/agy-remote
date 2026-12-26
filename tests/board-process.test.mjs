@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { conversationRows, renderActivity, renderNotice } from "../server/web/process.js";
+import { clearActivityRenderCache, conversationRows, renderActivity, renderNotice } from "../server/web/process.js";
 
 const escapeHtml = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -203,5 +203,56 @@ test("async notifications stay visible outside or inside the process timeline", 
   assert.equal(notice.item.content, "异步通知内容");
   assert.match(renderActivity(activity, renderOpts), /异步通知内容/);
   assert.equal(rows.at(-1).content, "完成");
+});
+
+test("renderActivity caches unchanged blocks and respects clearActivityRenderCache", () => {
+  clearActivityRenderCache();
+  let mdCalls = 0;
+  let copyCalls = 0;
+  const countingOpts = {
+    escapeHtml,
+    renderMarkdown: (md) => {
+      mdCalls += 1;
+      return `<p>${escapeHtml(md)}</p>`;
+    },
+    renderCopyButton: (text, opts = {}) => {
+      copyCalls += 1;
+      return renderCopyButton(text, opts);
+    },
+  };
+  const items = [
+    { kind: "user", idx: 0, step_index: 0, content: "go" },
+    {
+      kind: "assistant", idx: 1, step_index: 1, content: "阶段进展", thinking: "思考一",
+      tool_calls: [{ name: "read_file", args: "/a.txt", step_index: 2, pair_id: "p1" }],
+      tool_results: [{ step_index: 3, pair_id: "p1", content: "ok-a", error: "" }],
+    },
+  ];
+  const [activity1] = conversationRows(items, true).filter((r) => r.kind === "activity");
+  const html1 = renderActivity(activity1, countingOpts);
+  assert.equal(mdCalls, 1);
+  assert.equal(copyCalls, 1);
+
+  // Append a new tool call: progress note stays cached, no extra markdown/copy work
+  const items2 = [
+    ...items,
+    {
+      kind: "assistant", idx: 2, step_index: 4, content: "", thinking: "",
+      tool_calls: [{ name: "run_command", args: "pwd", step_index: 5 }],
+      tool_results: [],
+    },
+  ];
+  const [activity2] = conversationRows(items2, true).filter((r) => r.kind === "activity");
+  const html2 = renderActivity(activity2, countingOpts);
+  assert.equal(mdCalls, 1);
+  assert.equal(copyCalls, 1);
+  assert.match(html2, /pwd/);
+
+  // Clearing cache forces fresh render
+  clearActivityRenderCache();
+  const html1Again = renderActivity(activity1, countingOpts);
+  assert.equal(html1Again, html1);
+  assert.equal(mdCalls, 2);
+  assert.equal(copyCalls, 2);
 });
 

@@ -14,10 +14,10 @@ A lightweight Android app & zero-dependency web dashboard for monitoring and int
 
 ## Highlights
 
-- **Real-time Session Dashboard**: Fast read-only access to local `conversation_summaries.db`, paginated `transcript.jsonl`, and Artifacts, synced live via SSE.
+- **Real-time Session Dashboard**: Fast read-only access to local `conversation_summaries.db`, incrementally cached `transcript.jsonl`, and Artifacts with built-in HTTP `gzip` & `ETag`/`304` validation, synced live via SSE.
 - **Task progress and history**. When an agent uses `update_steps`, the checklist shows completed, active, and pending tasks. Progress opens during the current turn and folds when it ends. Expand a tool to load or copy its recorded text. Incomplete records are labeled.
 - **Mobile reading**. View tables and progress full screen. Scroll up to minimize the composer, then tap Reply to resume. Tap the subagent count to expand the strip.
-- **Remote Messaging & File Sharing**: Send multi-line messages, upload images/files, or share directly from other Android apps into any desktop conversation.
+- **Remote Messaging & Smart Image Sharing**: Send multi-line messages, upload images/files, or share directly from other Android apps into any desktop conversation (large photos and long screenshots are automatically downscaled and EXIF-oriented client-side before upload).
 - **New Conversations, Token Usage Sheet & Context Handoff**: Monitor active context window & cache hit rate, inspect aggregated main/subagent and per-model token usage, and trigger automated desktop-side context handoff to a fresh session.
 - **Android Background Alerts**: Native SSE watch service pushes Android notifications when a turn finishes, asks a question, or hits an error.
 - **Remote Emergency Stop (Optional Hook)**: Stop running conversations and subagents from your phone via official lifecycle hooks.

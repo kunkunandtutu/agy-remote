@@ -154,6 +154,44 @@ function taskStatusIcon(status) {
   return `<svg class="task-status${done ? ' done' : active ? ' active' : failed ? ' failed' : ''}" role="img" aria-label="${label}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`;
 }
 
+const ACTIVITY_BLOCK_CACHE_LIMIT = 512;
+const _activityBlockCache = new Map();
+
+export function clearActivityRenderCache() {
+  _activityBlockCache.clear();
+}
+
+function _cacheGetBlock(key) {
+  return _activityBlockCache.get(key);
+}
+
+function _cacheSetBlock(key, html) {
+  if (_activityBlockCache.size >= ACTIVITY_BLOCK_CACHE_LIMIT && !_activityBlockCache.has(key)) {
+    const oldest = _activityBlockCache.keys().next().value;
+    if (oldest !== undefined) _activityBlockCache.delete(oldest);
+  }
+  _activityBlockCache.set(key, html);
+  return html;
+}
+
+function _eventCachePart(event, id) {
+  if (event.type === 'thought') {
+    const t = String(event.text ?? '');
+    return `T:${id}:${t.length}:${t}`;
+  }
+  if (event.type === 'progress') {
+    const t = String(event.text ?? '');
+    return `P:${id}:${t.length}:${t}`;
+  }
+  if (event.type === 'notice') {
+    const it = event.item || {};
+    return `N:${id}:${it.level || ''}:${it.content || ''}`;
+  }
+  const c = event.call || {};
+  const r = event.result || {};
+  return `S:${id}:${event.failed ? 1 : 0}:${c.status || ''}:${c.name || ''}:${c.args || ''}:${c.args_ref || ''}:${r.error || ''}:${r.error_ref || ''}:${r.content || ''}:${r.content_ref || ''}`;
+}
+
 export function renderActivity(row, { escapeHtml: esc, renderMarkdown, renderCopyButton }) {
   const parts = [];
   if (row.progress) parts.push(`${row.progress} 条进展`);
@@ -189,29 +227,63 @@ export function renderActivity(row, { escapeHtml: esc, renderMarkdown, renderCop
       ${field('参数', call?.args, call?.args_ref)}${field('错误', result?.error, result?.error_ref)}${field('输出', result?.content, result?.content_ref)}
     </details>`;
   }
+  const cacheScope = `${row.idx ?? ''}:${row.step_index ?? ''}`;
   const blocks = [];
   for (let i = 0; i < row.events.length;) {
     const event = row.events[i];
     if (event.type === 'progress') {
-      blocks.push(`<section class="progress-note"><div class="progress-meta">中间进展${renderCopyButton(event.text, { ariaLabel: '复制中间进展' })}</div><div class="markdown-body">${renderMarkdown(event.text)}</div></section>`);
+      const ckey = `${cacheScope}|${_eventCachePart(event, i)}`;
+      let html = _cacheGetBlock(ckey);
+      if (html === undefined) {
+        html = _cacheSetBlock(
+          ckey,
+          `<section class="progress-note"><div class="progress-meta">中间进展${renderCopyButton(event.text, { ariaLabel: '复制中间进展' })}</div><div class="markdown-body">${renderMarkdown(event.text)}</div></section>`,
+        );
+      }
+      blocks.push(html);
       i++;
     } else if (event.type === 'notice') {
-      blocks.push(renderNotice(event.item, esc));
+      const ckey = `${cacheScope}|${_eventCachePart(event, i)}`;
+      let html = _cacheGetBlock(ckey);
+      if (html === undefined) {
+        html = _cacheSetBlock(ckey, renderNotice(event.item, esc));
+      }
+      blocks.push(html);
       i++;
     } else {
       const first = i;
-      let tools = 0;
-      let errorSteps = 0;
-      const steps = [];
+      const runEvents = [];
+      const keyParts = [cacheScope, `R:${first}`];
       while (i < row.events.length && ['tool', 'thought'].includes(row.events[i].type)) {
         const step = row.events[i];
-        if (step.type === 'tool') tools++;
-        if (step.failed) errorSteps++;
-        steps.push(stepHtml(step, i++));
+        runEvents.push([step, i]);
+        keyParts.push(_eventCachePart(step, i));
+        i++;
       }
-      const count = i - first - tools;
-      const label = [tools && `${tools} 条执行记录`, count && `${count} 段思考`].filter(Boolean).join(' · ');
-      blocks.push(`<details class="work-run" data-fold="run-${first}"><summary>${label}${errorSteps ? `<span class="tool-err-badge">${errorSteps} 个错误</span>` : ''}</summary>${steps.join('')}</details>`);
+      const ckey = keyParts.join('|');
+      let html = _cacheGetBlock(ckey);
+      if (html === undefined) {
+        let tools = 0;
+        let errorSteps = 0;
+        const steps = [];
+        for (const [step, stepId] of runEvents) {
+          if (step.type === 'tool') tools++;
+          if (step.failed) errorSteps++;
+          const stepKey = `${cacheScope}|${_eventCachePart(step, stepId)}`;
+          let sHtml = _cacheGetBlock(stepKey);
+          if (sHtml === undefined) {
+            sHtml = _cacheSetBlock(stepKey, stepHtml(step, stepId));
+          }
+          steps.push(sHtml);
+        }
+        const count = i - first - tools;
+        const label = [tools && `${tools} 条执行记录`, count && `${count} 段思考`].filter(Boolean).join(' · ');
+        html = _cacheSetBlock(
+          ckey,
+          `<details class="work-run" data-fold="run-${first}"><summary>${label}${errorSteps ? `<span class="tool-err-badge">${errorSteps} 个错误</span>` : ''}</summary>${steps.join('')}</details>`,
+        );
+      }
+      blocks.push(html);
     }
   }
   return `<div class="activity-head"><button type="button" class="link-btn" data-reader="process">全屏</button></div>

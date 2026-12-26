@@ -295,7 +295,6 @@ hooks["agy-remote-stop"] = {
 ask_cmd = f"{shlex.quote(py_bin)} {shlex.quote(ask_hook_dest)} --sidecar-id {shlex.quote(sidecar_id)}"
 hooks["agy-remote-ask-guard"] = {
     "enabled": True,
-    "PreInvocation": [{"type": "command", "command": ask_cmd, "timeout": 5}],
     "PreToolUse": [
         {
             "matcher": "ask_question",
